@@ -1,0 +1,15 @@
+services:
+  devices-monitor:
+    build: .
+    container_name: devices-monitor
+    restart: unless-stopped
+    # host network: needed for ARP scanning of the LAN (MAC addresses); app listens on 8011
+    network_mode: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    env_file: .env
+    volumes:
+      - ./data:/data   # events.log
+    environment:
+      - TZ=Europe/Bratislava

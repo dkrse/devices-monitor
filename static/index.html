@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Devices Monitor</title>
+<style>
+:root{--bg:#0f1419;--panel:#171e26;--panel2:#1f2833;--line:#2a3542;--text:#e3e8ee;--mut:#8b98a7;--acc:#3b9eff;--ok:#2fbf71;--off:#6b7785;--warn:#e5534b}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;align-items:center;gap:20px;padding:12px 20px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+header h1{font-size:17px;margin:0;font-weight:600}
+nav{display:flex;gap:4px;flex-wrap:wrap}
+nav button{background:none;border:0;color:var(--mut);padding:7px 12px;border-radius:6px;cursor:pointer;font:inherit}
+nav button.active,nav button:hover{background:var(--panel2);color:var(--text)}
+.spacer{flex:1}
+main{padding:20px;width:100%}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+.card h2{font-size:14px;margin:0 0 12px;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.tile .v{font-size:28px;font-weight:600;font-variant-numeric:tabular-nums}
+.tile .l{color:var(--mut);font-size:12px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:900px){.grid2{grid-template-columns:1fr}}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--mut);font-weight:500;font-size:12px;cursor:pointer;user-select:none}
+tbody tr:hover{background:var(--panel2)}
+td.num{text-align:right;font-variant-numeric:tabular-nums}
+.tw{overflow-x:auto}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--off);margin-right:6px}
+.dot.on{background:var(--ok);box-shadow:0 0 6px var(--ok)}
+.mut{color:var(--mut)}
+.small{font-size:12px}
+input,select{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px 10px;font:inherit}
+.b{display:inline-block;background:var(--acc);color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;font:inherit}
+.b.sec{background:var(--panel2);color:var(--text);border:1px solid var(--line)}
+.b.danger{background:transparent;color:var(--warn);border:1px solid var(--warn)}
+button.link{background:none;border:0;color:var(--acc);cursor:pointer;font:inherit;padding:0}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.form{display:grid;gap:10px;max-width:380px}
+.form label{display:grid;gap:4px;color:var(--mut);font-size:12px}
+.msg{padding:8px 12px;border-radius:6px;font-size:13px;display:none}
+.msg.err{display:block;background:#3a1c1c;color:#ff9b94}
+.msg.ok{display:block;background:#173325;color:#7ee2a8}
+#login{display:flex;align-items:center;justify-content:center;min-height:100vh}
+#login .card{width:340px}
+.bar{height:8px;background:var(--panel2);border-radius:4px;overflow:hidden;min-width:80px}
+.bar>i{display:block;height:100%;background:var(--acc)}
+canvas{width:100%;height:220px;display:block}
+.modal{position:fixed;inset:0;background:#000a;display:flex;align-items:flex-start;justify-content:center;padding:40px 16px;overflow:auto;z-index:10}
+.modal .card{width:min(900px,100%)}
+.hidden{display:none!important}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.seg button{background:none;border:0;color:var(--mut);padding:6px 11px;cursor:pointer;font:inherit}
+.seg button.active{background:var(--acc);color:#fff}
+.tl{position:relative;height:28px;background:var(--panel2);border-radius:5px;overflow:hidden;margin-top:6px}
+.tl>i{position:absolute;top:0;bottom:0;background:var(--ok);min-width:2px}
+.tl-ax{position:relative;height:16px;font-size:11px;color:var(--mut)}
+.tl-ax span{position:absolute;transform:translateX(-50%)}
+.tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:4px;border:1px solid var(--line);color:var(--mut);margin-left:4px}
+.k-NEW{color:#e3b341}.k-ONLINE{color:var(--ok)}.k-OFFLINE{color:var(--warn)}.k-SYSTEM{color:var(--mut)}.k-PING_DOWN{color:var(--warn)}.k-PING_UP{color:var(--ok)}.k-MERGE{color:#a371f7}
+.tag.unk{color:#e3b341;border-color:#e3b341}.tag.down{color:var(--warn);border-color:var(--warn)}.tag.rnd{color:#a371f7;border-color:#a371f7}
+.tile.click{cursor:pointer}.tile.click:hover{border-color:var(--acc)}
+.chk{display:flex;gap:6px;align-items:center;color:var(--text)}
+.stats4{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin:8px 0}
+.stats4 div{background:var(--panel2);border-radius:6px;padding:8px 10px}.stats4 b{display:block;font-size:18px}
+</style>
+</head>
+<body>
+
+<div id="login" class="hidden">
+  <div class="card">
+    <h2>Devices Monitor – sign in</h2>
+    <form class="form" id="loginForm">
+      <label>Username<input name="username" autocomplete="username" required></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <div id="loginMsg" class="msg"></div>
+      <button class="b">Sign in</button>
+    </form>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+<header>
+  <h1 style="display:flex;align-items:center;gap:8px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#3b9eff" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></svg>Devices Monitor</h1>
+  <nav id="nav">
+    <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="devices">Devices</button>
+    <button data-tab="networks">Networks</button>
+    <button data-tab="log">Log</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <div class="spacer"></div>
+  <select id="netFilter"><option value="">All networks</option></select>
+  <span class="mut small" id="lastScan"></span>
+  <button class="b sec" id="scanBtn">Scan now</button>
+  <span class="mut small" id="who"></span>
+  <button class="link" id="logoutBtn">Sign out</button>
+</header>
+<main>
+
+<section data-page="overview">
+  <div class="tiles">
+    <div class="tile"><div class="v" id="tOnline">–</div><div class="l">Online now</div></div>
+    <div class="tile"><div class="v" id="tTotal">–</div><div class="l">Known devices</div></div>
+    <div class="tile"><div class="v" id="tNewDay">–</div><div class="l">New today</div></div>
+    <div class="tile"><div class="v" id="tNewWeek">–</div><div class="l">New in 7 days</div></div>
+    <div class="tile click" id="tUnknownTile" title="Show unknown devices"><div class="v" id="tUnknown" style="color:#e3b341">–</div><div class="l">Unknown (not approved)</div></div>
+  </div>
+  <div class="grid2">
+    <div class="card"><h2>Online devices – last 24 h</h2><canvas id="cTimeline"></canvas></div>
+    <div class="card"><h2>Activity by hour of day (30-day average)</h2><canvas id="cHours"></canvas></div>
+    <div class="card"><h2>Devices per day – 30 days</h2><canvas id="cDailyDev"></canvas></div>
+    <div class="card"><h2>Total connected time per day (hours) – 30 days</h2><canvas id="cDailyHrs"></canvas></div>
+  </div>
+  <div class="grid2">
+    <div class="card">
+      <div class="row" style="justify-content:space-between"><h2 style="margin:0">Longest connected</h2><span class="seg" id="topPeriod"></span></div>
+      <div id="topList"></div>
+    </div>
+    <div class="card"><h2>Vendors</h2><div id="vendorList"></div></div>
+  </div>
+</section>
+
+<section data-page="devices" class="hidden">
+  <div class="card">
+    <div class="row">
+      <span class="mut">Connected time for:</span><span class="seg" id="devPeriod"></span>
+      <input id="devSearch" placeholder="Search (IP, MAC, name, note…)" style="flex:1;min-width:200px">
+      <label class="mut small"><input type="checkbox" id="onlyOnline"> online only</label>
+      <label class="mut small"><input type="checkbox" id="onlyUnknown"> unknown only</label>
+      <button class="b sec" id="approveShown">Approve shown</button>
+      <button class="b sec" id="csvBtn">Export CSV</button>
+    </div>
+    <div class="tw"><table>
+      <thead><tr>
+        <th data-s="online">Status</th><th data-s="name">Name</th><th data-s="ip">IP</th><th data-s="mac">MAC</th>
+        <th data-s="vendor">Vendor</th><th data-s="network">Network</th><th data-s="connected_secs" class="num">Connected</th>
+        <th data-s="since">Online since / last seen</th><th></th>
+      </tr></thead>
+      <tbody id="devBody"></tbody>
+    </table></div>
+  </div>
+</section>
+
+<section data-page="networks" class="hidden">
+  <div class="card">
+    <h2>Monitored networks</h2>
+    <div class="tw"><table>
+      <thead><tr><th>Name</th><th>Range (CIDR)</th><th>Enabled</th><th class="num">Online</th><th class="num">Devices</th><th>Last scan</th><th></th></tr></thead>
+      <tbody id="netBody"></tbody>
+    </table></div>
+  </div>
+  <div class="card">
+    <h2>Add network</h2>
+    <form class="row" id="netForm">
+      <input name="name" placeholder="Name (e.g. IoT)">
+      <input name="cidr" placeholder="192.168.2.0/24" required>
+      <button class="b">Add</button>
+    </form>
+    <div id="netMsg" class="msg"></div>
+  </div>
+</section>
+
+<section data-page="settings" class="hidden">
+  <div class="grid2">
+    <div class="card">
+      <h2>Scanning</h2>
+      <form class="form" id="setForm">
+        <label>Scan interval (seconds)<input name="scan_interval" type="number" min="15" max="3600"></label>
+        <label>Mark device offline after this many missed scans<input name="offline_after_misses" type="number" min="1" max="20"></label>
+        <label>Keep history (days)<input name="retention_days" type="number" min="7" max="3650"></label>
+        <label>Ping interval for monitored devices (seconds)<input name="ping_interval" type="number" min="5" max="3600"></label>
+        <label>Log "ping down" after this many failed pings in a row<input name="ping_fail_threshold" type="number" min="1" max="100"></label>
+        <div id="setMsg" class="msg"></div>
+        <button class="b">Save</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Account</h2>
+      <p class="mut">Signed in as <b id="setUser"></b></p>
+      <button class="b" id="pwBtn" type="button">Change password</button>
+    </div>
+  </div>
+</section>
+
+<section data-page="log" class="hidden">
+  <div class="card">
+    <div class="row">
+      <span class="seg" id="logKind"></span>
+      <input id="logSearch" placeholder="Search in log…" style="flex:1;min-width:200px">
+      <button class="b sec" id="logRefresh">Refresh</button>
+      <a class="b sec" href="/api/log/download" style="text-decoration:none">Download .log</a>
+    </div>
+    <div class="mut small" id="logFile" style="margin-bottom:8px"></div>
+    <div class="tw"><table><thead><tr><th>Time</th><th>Type</th><th>Message</th></tr></thead><tbody id="logBody"></tbody></table></div>
+  </div>
+</section>
+</main>
+</div>
+
+<div id="pwModal" class="modal hidden">
+  <div class="card" style="width:min(420px,100%)">
+    <div class="row" style="justify-content:space-between"><h2 style="margin:0">Change password</h2><button class="b sec" id="pwClose" type="button">Close</button></div>
+    <form class="form" id="pwForm" style="max-width:none">
+      <label>Current password<input name="old_password" type="password" required autocomplete="current-password"></label>
+      <label>New password<input name="new_password" type="password" required autocomplete="new-password"></label>
+      <label>Repeat new password<input name="new2" type="password" required autocomplete="new-password"></label>
+      <div id="pwMsg" class="msg"></div>
+      <button class="b">Change password</button>
+    </form>
+  </div>
+</div>
+
+<div id="modal" class="modal hidden">
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0" id="mTitle"></h2>
+      <button class="b sec" id="mClose">Close</button>
+    </div>
+    <div class="row">
+      <input id="mAlias" placeholder="Custom device name" style="flex:1">
+      <button class="b sec" id="mWake">Wake (WoL)</button>
+      <button class="b danger" id="mDelete">Delete</button>
+    </div>
+    <textarea id="mNote" rows="3" placeholder="Note (e.g. location, owner…)" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:8px;font:inherit;margin-bottom:8px"></textarea>
+    <div class="row"><button class="b" id="mSave">Save name and note</button><span class="mut small">Name and note are bound to the MAC address – they persist when the IP changes.</span></div>
+    <div class="mut small" id="mInfo" style="margin-bottom:12px"></div>
+    <div class="row">
+      <label class="chk"><input type="checkbox" id="mApproved"> Known / approved device</label>
+      <label class="chk"><input type="checkbox" id="mWatch"> Log online / offline events</label>
+      <label class="chk"><input type="checkbox" id="mPing"> Ping monitoring (latency &amp; availability)</label>
+    </div>
+    <div class="row" id="mMergeRow">
+      <span class="mut">Merge this device into:</span>
+      <select id="mMergeTo" style="flex:1;min-width:200px"></select>
+      <button class="b sec" id="mMerge" type="button">Merge</button>
+    </div>
+    <h2 style="margin-top:8px">Day timeline</h2>
+    <div class="row"><input type="date" id="mDate"><button class="b sec" id="mPrev" type="button">◀</button><button class="b sec" id="mNext" type="button">▶</button><span class="mut small" id="mTlSum"></span></div>
+    <div class="tl" id="mTl"></div>
+    <div class="tl-ax" id="mTlAx"></div>
+    <div id="mPingBox" class="hidden">
+      <h2 style="margin-top:16px">Ping</h2>
+      <div class="stats4" id="mPingStats"></div>
+      <canvas id="cPing" style="height:160px"></canvas>
+    </div>
+    <h2 style="margin-top:16px">Connected time</h2>
+    <div class="row"><span class="seg" id="mGroup"></span><span class="mut small" id="mSum"></span></div>
+    <canvas id="cDev"></canvas>
+    <h2 style="margin-top:16px">Recent sessions</h2>
+    <div class="tw" style="max-height:260px;overflow:auto"><table><thead><tr><th>From</th><th>To</th><th class="num">Duration</th></tr></thead><tbody id="mSess"></tbody></table></div>
+  </div>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const PERIODS = [["day","Today"],["week","This week"],["month","This month"],["year","This year"],["24h","24 h"],["7d","7 days"],["30d","30 days"],["all","All time"]];
+const state = { tab:"overview", devPeriod:"day", topPeriod:"day", sort:{k:"online",d:-1}, devices:[], devId:null, mGroup:"day" };
+
+async function api(path, opts={}) {
+  const r = await fetch(path, { headers: {"Content-Type":"application/json"}, credentials:"same-origin", ...opts,
+    body: opts.body ? JSON.stringify(opts.body) : undefined });
+  if (r.status === 401 && path !== "/api/login") { showLogin(); throw new Error("Not signed in"); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+function msg(el, text, ok) { el.textContent = text; el.className = "msg " + (ok ? "ok" : "err"); if (ok) setTimeout(()=>el.className="msg", 3000); }
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function dur(s) {
+  s = Math.round(s || 0);
+  if (s < 60) return s + " s";
+  const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60);
+  if (d) return `${d} d ${h} h`;
+  if (h) return `${h} h ${m} min`;
+  return `${m} min`;
+}
+const p2 = n => String(n).padStart(2, "0");
+const fdate = d => `${p2(d.getDate())}-${p2(d.getMonth()+1)}-${d.getFullYear()}`;   // dd-mm-yyyy
+const fdt = t => { if (!t) return "–"; const d = new Date(t); return `${fdate(d)} ${p2(d.getHours())}:${p2(d.getMinutes())}`; };
+const fdm = d => `${p2(d.getDate())}-${p2(d.getMonth()+1)}`;                           // dd-mm (chart axis)
+function ago(t) { const s = (Date.now() - new Date(t))/1000; return s < 90 ? "just now" : dur(s) + " ago"; }
+const dname = d => d.alias || d.hostname || d.ip;
+const netParam = () => $("#netFilter").value ? "&network=" + $("#netFilter").value : "";
+
+function seg(el, items, cur, onChange) {
+  el.innerHTML = items.map(([v,l]) => `<button data-v="${v}" class="${v===cur?"active":""}">${l}</button>`).join("");
+  el.onclick = e => { const v = e.target.dataset.v; if (!v) return; [...el.children].forEach(b=>b.classList.toggle("active", b.dataset.v===v)); onChange(v); };
+}
+
+// --- simple canvas bar chart ---
+function barChart(cv, labels, values, {color="#3b9eff", fmt=v=>v, labelEvery=1}={}) {
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W*dpr; cv.height = H*dpr;
+  const c = cv.getContext("2d"); c.scale(dpr,dpr); c.clearRect(0,0,W,H);
+  const pl = 44, pb = 22, pt = 8, pr = 6, cw = W-pl-pr, ch = H-pb-pt;
+  const max = Math.max(1e-9, ...values), nice = niceMax(max);
+  c.font = "11px system-ui"; c.fillStyle = "#8b98a7"; c.strokeStyle = "#2a3542"; c.textAlign = "right";
+  for (let i=0;i<=4;i++) { const y = pt + ch - ch*i/4; c.beginPath(); c.moveTo(pl,y); c.lineTo(W-pr,y); c.stroke(); c.fillText(fmt(nice*i/4), pl-6, y+4); }
+  const bw = cw / values.length;
+  c.textAlign = "center";
+  values.forEach((v,i) => {
+    const h = ch * v / nice;
+    c.fillStyle = color; c.fillRect(pl + i*bw + bw*0.15, pt+ch-h, Math.max(1,bw*0.7), h);
+    if (i % labelEvery === 0) { c.fillStyle = "#8b98a7"; c.fillText(labels[i], pl + i*bw + bw/2, H-6); }
+  });
+  cv._data = {labels, values, pl, bw, fmt};
+  cv.onmousemove = e => { const r = cv.getBoundingClientRect(), i = Math.floor((e.clientX - r.left - pl)/bw); cv.title = (i>=0 && i<values.length) ? `${labels[i]}: ${fmt(values[i])}` : ""; };
+}
+function niceMax(v) { const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1,2,2.5,5,10]) if (m*p >= v) return m*p; return 10*p; }
+const hFmt = v => (v/3600).toFixed(v/3600 < 10 ? 1 : 0);
+const nFmt = v => (Math.round(v*10)/10).toString();
+
+// --- views ---
+async function loadOverview() {
+  const s = await api(`/api/stats?period=${state.topPeriod}${netParam()}`);
+  $("#tOnline").textContent = s.online; $("#tTotal").textContent = s.total;
+  $("#tNewDay").textContent = s.new_today; $("#tNewWeek").textContent = s.new_week; $("#tUnknown").textContent = s.unknown;
+  $("#lastScan").textContent = s.last_scan ? "scan: " + ago(s.last_scan) : "no scan yet";
+  barChart($("#cTimeline"), s.timeline.map(x=>new Date(x.t).getHours()+"h"), s.timeline.map(x=>x.avg), {fmt:nFmt, labelEvery:3});
+  barChart($("#cHours"), s.by_hour.map((_,i)=>i+"h"), s.by_hour, {color:"#a371f7", fmt:nFmt, labelEvery:3});
+  const dl = s.daily.map(x=>{return fdm(new Date(x.t))});
+  barChart($("#cDailyDev"), dl, s.daily.map(x=>x.devices), {color:"#2fbf71", fmt:nFmt, labelEvery:5});
+  barChart($("#cDailyHrs"), dl, s.daily.map(x=>x.secs), {color:"#e3b341", fmt:hFmt, labelEvery:5});
+  const tmax = Math.max(1, ...s.top.map(x=>x.secs));
+  $("#topList").innerHTML = s.top.length ? `<table>${s.top.map(t=>`<tr><td><button class="link" onclick="openDevice(${t.id})">${esc(t.name)}</button></td>
+    <td style="width:40%"><div class="bar"><i style="width:${100*t.secs/tmax}%"></i></div></td><td class="num">${dur(t.secs)}</td></tr>`).join("")}</table>` : `<div class="mut">No data</div>`;
+  const vmax = Math.max(1, ...s.vendors.map(x=>x.count));
+  $("#vendorList").innerHTML = `<table>${s.vendors.map(v=>`<tr><td>${esc(v.name)}</td><td style="width:40%"><div class="bar"><i style="width:${100*v.count/vmax}%;background:#a371f7"></i></div></td><td class="num">${v.count}</td></tr>`).join("")}</table>`;
+}
+
+async function loadDevices() {
+  const r = await api(`/api/devices?period=${state.devPeriod}${netParam()}`);
+  state.devices = r.devices; renderDevices();
+}
+function renderDevices() {
+  const q = $("#devSearch").value.toLowerCase(), only = $("#onlyOnline").checked, {k,d} = state.sort;
+  const val = x => k==="name" ? dname(x).toLowerCase() : k==="ip" ? x.ip.split(".").map(n=>n.padStart(3,"0")).join(".") :
+    k==="since" ? (x.online ? x.online_since : x.last_seen) : (x[k] ?? "");
+  const onlyUnk = $("#onlyUnknown").checked;
+  state.shown = null;
+  let list = state.devices.filter(x => (!only || x.online) && (!onlyUnk || !x.approved) && (!q || [dname(x), x.ip, x.mac, x.vendor, x.hostname, x.note].join(" ").toLowerCase().includes(q)));
+  list.sort((a,b) => { const A=val(a), B=val(b); return (A>B?1:A<B?-1:0)*d; });
+  state.shown = list;
+  $("#devBody").innerHTML = list.map(x => `<tr>
+    <td><span class="dot ${x.online?"on":""}"></span>${x.online?"online":"offline"}</td>
+    <td><button class="link" onclick="openDevice(${x.id})">${esc(dname(x))}</button>${x.watch?'<span class="tag">watch</span>':""}${x.ping?'<span class="tag">ping</span>':""}${!x.approved?'<span class="tag unk">unknown</span>':""}${x.random_mac?'<span class="tag rnd" title="Locally administered (random/private) MAC address">random MAC</span>':""}${x.ping_down?'<span class="tag down">ping down</span>':""}${x.alias && x.hostname ? `<div class="mut small">${esc(x.hostname)}</div>`:""}${x.note ? `<div class="mut small" title="${esc(x.note)}">${esc([...x.note].length>10?[...x.note].slice(0,10).join("")+"...":x.note)}</div>`:""}</td>
+    <td>${esc(x.ip)}</td><td class="mut">${esc(x.mac||"–")}</td><td class="mut">${esc(x.vendor||"–")}</td><td class="mut">${esc(x.network||"–")}</td>
+    <td class="num">${dur(x.connected_secs)}</td>
+    <td class="mut small">${x.online ? "since " + fdt(x.online_since) + " (" + dur((Date.now()-new Date(x.online_since))/1000) + ")" : ago(x.last_seen)}</td>
+    <td><button class="link" onclick="openDevice(${x.id})">details</button>${x.mac ? ` · <button class="link" onclick="wake(${x.id})">wake</button>` : ""}</td></tr>`).join("")
+    || `<tr><td colspan="9" class="mut">No devices</td></tr>`;
+}
+
+async function loadNetworks() {
+  const nets = await api("/api/networks");
+  const sel = $("#netFilter"), cur = sel.value;
+  sel.innerHTML = `<option value="">All networks</option>` + nets.map(n=>`<option value="${n.id}">${esc(n.name)} (${esc(n.cidr)})</option>`).join("");
+  sel.value = cur;
+  $("#netBody").innerHTML = nets.map(n => `<tr data-id="${n.id}">
+    <td><input class="n-name" value="${esc(n.name)}"></td><td><input class="n-cidr" value="${esc(n.cidr)}"></td>
+    <td><input type="checkbox" class="n-en" ${n.enabled?"checked":""}></td>
+    <td class="num">${n.online}</td><td class="num">${n.total}</td><td class="mut small">${n.last_scan?ago(n.last_scan):"–"}</td>
+    <td><button class="b sec" onclick="saveNet(${n.id})">Save</button> <button class="b danger" onclick="delNet(${n.id})">Delete</button></td></tr>`).join("");
+  return nets;
+}
+async function saveNet(id) {
+  const tr = document.querySelector(`#netBody tr[data-id="${id}"]`);
+  try { await api(`/api/networks/${id}`, {method:"PUT", body:{name:tr.querySelector(".n-name").value, cidr:tr.querySelector(".n-cidr").value, enabled:tr.querySelector(".n-en").checked}});
+    msg($("#netMsg"), "Saved", true); loadNetworks(); } catch(e) { msg($("#netMsg"), e.message); }
+}
+async function delNet(id) {
+  if (!confirm("Delete this network? Devices are kept but lose their network assignment.")) return;
+  await api(`/api/networks/${id}`, {method:"DELETE"}); loadNetworks();
+}
+
+async function loadSettings() {
+  $("#setUser").textContent = $("#who").textContent;
+  const s = await api("/api/settings");
+  for (const k in s) { const i = $("#setForm").elements[k]; if (i) i.value = s[k]; }
+}
+
+// ---- day timeline ----
+const isoDay = d => `${d.getFullYear()}-${p2(d.getMonth()+1)}-${p2(d.getDate())}`;
+async function loadTimeline() {
+  const t = await api(`/api/devices/${state.devId}/timeline?date=${$("#mDate").value}`);
+  const s0 = new Date(t.day_start).getTime(), span = new Date(t.day_end).getTime() - s0;
+  $("#mTl").innerHTML = t.segments.map(g => {
+    const a = new Date(g.start).getTime(), b = new Date(g.end).getTime();
+    return `<i style="left:${100*(a-s0)/span}%;width:${100*(b-a)/span}%" title="${fdt(g.start)} – ${fdt(g.end)} (${dur((b-a)/1000)})"></i>`;
+  }).join("");
+  $("#mTlAx").innerHTML = [0,3,6,9,12,15,18,21,24].map(h=>`<span style="left:${100*h/24}%">${p2(h)}:00</span>`).join("");
+  $("#mTlSum").textContent = `${fdate(new Date(t.day_start))} · connected ${dur(t.total_secs)} · ${t.segments.length} session(s)`;
+}
+function shiftDay(n) { const d = new Date($("#mDate").value + "T12:00:00"); d.setDate(d.getDate()+n); $("#mDate").value = isoDay(d); loadTimeline(); }
+
+// ---- ping ----
+async function loadPing() {
+  const on = $("#mPing").checked;
+  $("#mPingBox").classList.toggle("hidden", !on);
+  if (!on) return;
+  const p = await api(`/api/devices/${state.devId}/ping`);
+  const pct = v => v == null ? "–" : v.toFixed(v >= 99.95 ? 0 : 1) + " %";
+  const ms = v => v == null ? "–" : v.toFixed(v < 10 ? 2 : 1) + " ms";
+  $("#mPingStats").innerHTML = [
+    ["Last", p.last_ts ? (p.last_rtt == null ? "timeout" : ms(p.last_rtt)) : "waiting…"],
+    ["Avg 24 h", ms(p.avg_24h)], ["Min / max 24 h", `${ms(p.min_24h)} / ${ms(p.max_24h)}`],
+    ["Availability 24 h", pct(p.avail_24h)], ["Availability 7 d", pct(p.avail_7d)], ["Availability 30 d", pct(p.avail_30d)],
+  ].map(([l,v])=>`<div><span class="mut small">${l}</span><b>${v}</b></div>`).join("");
+  barChart($("#cPing"), p.points.map(x=>{const d=new Date(x.t); return p2(d.getHours())+":"+p2(d.getMinutes());}), p.points.map(x=>x.rtt ?? 0),
+    {color:"#a371f7", fmt:v=>v.toFixed(1), labelEvery: Math.max(1, Math.ceil(p.points.length/8))});
+}
+
+async function saveFlags() {
+  await api(`/api/devices/${state.devId}`, {method:"PUT", body:{watch:$("#mWatch").checked, ping:$("#mPing").checked, approved:$("#mApproved").checked}});
+  const d = state.devices.find(x=>x.id===state.devId); if (d) { d.watch = $("#mWatch").checked; d.ping = $("#mPing").checked; d.approved = $("#mApproved").checked; }
+  loadPing(); if (state.tab==="devices") renderDevices();
+}
+
+async function openDevice(id) {
+  state.devId = id;
+  let d = state.devices.find(x=>x.id===id);
+  if (!d) { const r = await api(`/api/devices?period=${state.devPeriod}`); state.devices = r.devices; d = r.devices.find(x=>x.id===id); }
+  $("#mTitle").textContent = dname(d);
+  $("#mAlias").value = d.alias || ""; $("#mNote").value = d.note || "";
+  $("#mWatch").checked = !!d.watch; $("#mPing").checked = !!d.ping; $("#mApproved").checked = !!d.approved;
+  const others = (state.devices.length ? state.devices : []).filter(x => x.id !== d.id).sort((a,b)=>dname(a).localeCompare(dname(b)));
+  $("#mMergeTo").innerHTML = `<option value="">– select device –</option>` + others.map(x=>`<option value="${x.id}">${esc(dname(x))} (${esc(x.ip)}, ${esc(x.mac||"no MAC")})</option>`).join("");
+  $("#mDate").value = isoDay(new Date()); loadTimeline(); loadPing();
+  $("#mInfo").innerHTML = `${d.online?'<span class="dot on"></span>online':'<span class="dot"></span>offline'} · IP ${esc(d.ip)} · MAC ${esc(d.mac||"–")} · ${esc(d.vendor||"")} ${d.hostname?"· "+esc(d.hostname):""}<br>
+    First seen: ${fdt(d.first_seen)} · Last seen: ${fdt(d.last_seen)}
+    ${d.random_mac ? `<br><span style="color:#a371f7">Random / private MAC address</span> – the device (usually a phone) may appear under a new MAC later; merge such duplicates into one device below.` : ""}
+    ${d.extra_macs && d.extra_macs.length ? `<br>Merged MACs: ${d.extra_macs.map(esc).join(", ")}` : ""}`;
+  $("#modal").classList.remove("hidden");
+  seg($("#mGroup"), [["hour","hourly (24 h)"],["day","daily (30 days)"],["week","weekly (12 wk)"],["month","monthly (12 mo)"]], state.mGroup, v=>{state.mGroup=v; loadDevHist();});
+  loadDevHist();
+  const ss = await api(`/api/devices/${id}/sessions`);
+  $("#mSess").innerHTML = ss.map(s=>`<tr><td>${fdt(s.start)}</td><td>${fdt(s.end)}</td><td class="num">${dur((new Date(s.end)-new Date(s.start))/1000)}</td></tr>`).join("");
+}
+async function loadDevHist() {
+  const h = await api(`/api/devices/${state.devId}/history?group=${state.mGroup}`);
+  const lab = t => { const d = new Date(t); return state.mGroup==="hour" ? d.getHours()+"h" : state.mGroup==="month" ? p2(d.getMonth()+1)+"-"+d.getFullYear() : fdm(d); };
+  const vals = h.buckets.map(b=>b.secs);
+  $("#mSum").textContent = "total: " + dur(vals.reduce((a,b)=>a+b,0));
+  barChart($("#cDev"), h.buckets.map(b=>lab(b.t)), vals, {fmt: state.mGroup==="hour" ? (v=>Math.round(v/60)+"m") : hFmt, labelEvery: state.mGroup==="day"?5:state.mGroup==="hour"?3:1});
+}
+
+const LOGKINDS = [["","All"],["NEW","New"],["ONLINE","Online"],["OFFLINE","Offline"],["PING_DOWN","Ping down"],["PING_UP","Ping up"],["MERGE","Merge"],["SYSTEM","System"]];
+state.logKind = "";
+async function loadLog() {
+  const r = await api(`/api/log?limit=1000&kind=${state.logKind}&q=${encodeURIComponent($("#logSearch").value)}`);
+  $("#logFile").textContent = "File: " + r.file;
+  $("#logBody").innerHTML = r.entries.map(e=>`<tr><td class="mut">${esc(e.ts)}</td><td class="k-${esc(e.kind)}">${esc(e.kind)}</td><td style="white-space:normal">${esc(e.msg)}</td></tr>`).join("")
+    || `<tr><td colspan="3" class="mut">No entries</td></tr>`;
+}
+
+function showTab(t) {
+  state.tab = t;
+  document.querySelectorAll("#nav button").forEach(b=>b.classList.toggle("active", b.dataset.tab===t));
+  document.querySelectorAll("section[data-page]").forEach(s=>s.classList.toggle("hidden", s.dataset.page!==t));
+  refresh();
+}
+async function refresh() {
+  try {
+    if (state.tab==="overview") await loadOverview();
+    if (state.tab==="devices") await loadDevices();
+    if (state.tab==="networks") await loadNetworks();
+    if (state.tab==="settings") await loadSettings();
+    if (state.tab==="log") await loadLog();
+  } catch(e) { console.error(e); }
+}
+
+function showLogin() { $("#app").classList.add("hidden"); $("#login").classList.remove("hidden"); }
+async function start() {
+  try { const me = await api("/api/me"); $("#who").textContent = me.username; } catch { return; }
+  $("#login").classList.add("hidden"); $("#app").classList.remove("hidden");
+  await loadNetworks(); showTab(state.tab);
+}
+
+$("#loginForm").onsubmit = async e => {
+  e.preventDefault(); const f = e.target.elements;
+  try { await api("/api/login", {method:"POST", body:{username:f.username.value, password:f.password.value}}); f.password.value=""; start(); }
+  catch(err) { msg($("#loginMsg"), err.message); }
+};
+$("#logoutBtn").onclick = async () => { await api("/api/logout", {method:"POST"}).catch(()=>{}); showLogin(); };
+$("#nav").onclick = e => e.target.dataset.tab && showTab(e.target.dataset.tab);
+$("#netFilter").onchange = refresh;
+$("#scanBtn").onclick = async () => { await api("/api/scan", {method:"POST"}); $("#lastScan").textContent = "scanning…"; setTimeout(refresh, 8000); };
+$("#devSearch").oninput = renderDevices; $("#onlyOnline").onchange = renderDevices;
+document.querySelectorAll("th[data-s]").forEach(th => th.onclick = () => {
+  const k = th.dataset.s; state.sort = {k, d: state.sort.k===k ? -state.sort.d : (k==="name"||k==="ip"||k==="mac"||k==="vendor"||k==="network" ? 1 : -1)}; renderDevices();
+});
+seg($("#devPeriod"), PERIODS, state.devPeriod, v=>{state.devPeriod=v; loadDevices();});
+seg($("#topPeriod"), PERIODS, state.topPeriod, v=>{state.topPeriod=v; loadOverview();});
+$("#netForm").onsubmit = async e => {
+  e.preventDefault(); const f = e.target.elements;
+  try { await api("/api/networks", {method:"POST", body:{name:f.name.value, cidr:f.cidr.value}}); e.target.reset(); msg($("#netMsg"), "Network added, scanning…", true); loadNetworks(); }
+  catch(err) { msg($("#netMsg"), err.message); }
+};
+$("#setForm").onsubmit = async e => {
+  e.preventDefault(); const f = e.target.elements;
+  try { await api("/api/settings", {method:"PUT", body:{scan_interval:+f.scan_interval.value, offline_after_misses:+f.offline_after_misses.value, retention_days:+f.retention_days.value, ping_interval:+f.ping_interval.value, ping_fail_threshold:+f.ping_fail_threshold.value}}); msg($("#setMsg"), "Saved", true); }
+  catch(err) { msg($("#setMsg"), err.message); }
+};
+$("#pwForm").onsubmit = async e => {
+  e.preventDefault(); const f = e.target.elements;
+  if (f.new_password.value !== f.new2.value) return msg($("#pwMsg"), "New passwords do not match");
+  try { await api("/api/password", {method:"POST", body:{old_password:f.old_password.value, new_password:f.new_password.value}}); e.target.reset(); msg($("#pwMsg"), "Password changed", true); setTimeout(()=>$("#pwModal").classList.add("hidden"), 1200); }
+  catch(err) { msg($("#pwMsg"), err.message); }
+};
+async function wake(id) {
+  try { const r = await api(`/api/devices/${id}/wake`, {method:"POST"}); alert(`Wake-on-LAN packet sent to ${r.mac}. The device must support WoL and have it enabled.`); }
+  catch(e) { alert("Wake failed: " + e.message); }
+}
+$("#mWake").onclick = () => wake(state.devId);
+$("#mWatch").onchange = saveFlags; $("#mApproved").onchange = saveFlags;
+$("#onlyUnknown").onchange = renderDevices;
+$("#tUnknownTile").onclick = () => { $("#onlyUnknown").checked = true; showTab("devices"); };
+$("#approveShown").onclick = async () => {
+  const ids = (state.shown || []).filter(x => !x.approved).map(x => x.id);
+  if (!ids.length) return alert("No unknown devices in the current list.");
+  if (!confirm(`Mark ${ids.length} shown device(s) as known / approved?`)) return;
+  await api("/api/devices/approve", {method:"POST", body:{ids, approved:true}}); loadDevices();
+};
+$("#mMerge").onclick = async () => {
+  const into = +$("#mMergeTo").value; if (!into) return alert("Select the device to merge into.");
+  const target = $("#mMergeTo").selectedOptions[0].textContent;
+  if (!confirm(`Merge "${$("#mTitle").textContent}" into "${target}"?\nHistory and ping data are moved, this device entry is removed and its MAC will be counted for the target device from now on.`)) return;
+  try { await api(`/api/devices/${state.devId}/merge`, {method:"POST", body:{into}}); $("#modal").classList.add("hidden"); await loadDevices(); openDevice(into); }
+  catch(e) { alert("Merge failed: " + e.message); }
+}; $("#mPing").onchange = saveFlags;
+$("#mDate").onchange = loadTimeline; $("#mPrev").onclick = () => shiftDay(-1); $("#mNext").onclick = () => shiftDay(1);
+$("#pwBtn").onclick = () => { $("#pwForm").reset(); $("#pwMsg").className = "msg"; $("#pwModal").classList.remove("hidden"); $("#pwForm").elements.old_password.focus(); };
+$("#pwClose").onclick = () => $("#pwModal").classList.add("hidden");
+$("#pwModal").onclick = e => { if (e.target.id==="pwModal") $("#pwModal").classList.add("hidden"); };
+document.addEventListener("keydown", e => { if (e.key==="Escape") { $("#pwModal").classList.add("hidden"); $("#modal").classList.add("hidden"); } });
+$("#csvBtn").onclick = () => { location.href = `/api/export.csv?period=${state.devPeriod}${netParam()}`; };
+seg($("#logKind"), LOGKINDS, "", v=>{state.logKind=v; loadLog();});
+$("#logRefresh").onclick = loadLog;
+let logT; $("#logSearch").oninput = () => { clearTimeout(logT); logT = setTimeout(loadLog, 300); };
+$("#mClose").onclick = () => $("#modal").classList.add("hidden");
+$("#modal").onclick = e => { if (e.target.id==="modal") $("#modal").classList.add("hidden"); };
+$("#mSave").onclick = async () => { await api(`/api/devices/${state.devId}`, {method:"PUT", body:{alias:$("#mAlias").value, note:$("#mNote").value}}); $("#modal").classList.add("hidden"); refresh(); };
+$("#mDelete").onclick = async () => { if (!confirm("Delete this device including its history?")) return; await api(`/api/devices/${state.devId}`, {method:"DELETE"}); $("#modal").classList.add("hidden"); refresh(); };
+let resizeT; window.addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTimeout(() => state.tab==="overview" && loadOverview(), 300); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("#app").classList.contains("hidden")) refresh(); });
+setInterval(() => { if (!document.hidden && !$("#app").classList.contains("hidden") && state.tab!=="settings" && state.tab!=="networks" && $("#modal").classList.contains("hidden")) refresh(); }, 30000);
+start().then(() => { if ($("#app").classList.contains("hidden")) showLogin(); });
+</script>
+</body>
+</html>

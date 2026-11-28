@@ -1,0 +1,1507 @@
+use argon2::{
+    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
+use axum::{
+    extract::{Path, Query, Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post, put},
+    Json, Router,
+};
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use chrono::{DateTime, Utc};
+use rand::{distributions::Alphanumeric, Rng};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::{postgres::PgPoolOptions, Executor, PgPool, Row};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Notify;
+
+mod eventlog;
+use eventlog::EventLog;
+
+#[derive(Clone)]
+struct AppState {
+    db: PgPool,
+    scan_now: Arc<Notify>,
+    log: Arc<EventLog>,
+    /// short-lived cache for the expensive "activity by hour of day" aggregate, keyed by network filter
+    by_hour_cache: Arc<std::sync::Mutex<std::collections::HashMap<Option<i32>, (std::time::Instant, Vec<f64>)>>>,
+}
+
+impl AppState {
+    fn new(db: PgPool, log: EventLog) -> Self {
+        AppState { db, scan_now: Arc::new(Notify::new()), log: Arc::new(log), by_hour_cache: Default::default() }
+    }
+}
+
+const BY_HOUR_TTL: Duration = Duration::from_secs(300);
+const NMAP_TIMEOUT: Duration = Duration::from_secs(600);
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+const PING_CONCURRENCY: usize = 32;
+
+type ApiResult = Result<Response, AppError>;
+
+#[derive(Debug)]
+struct AppError(StatusCode, String);
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+impl From<sqlx::Error> for AppError {
+    fn from(e: sqlx::Error) -> Self {
+        tracing::error!("db: {e}");
+        AppError(StatusCode::INTERNAL_SERVER_ERROR, "Database error".into())
+    }
+}
+fn bad(msg: &str) -> AppError {
+    AppError(StatusCode::BAD_REQUEST, msg.into())
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    username TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token TEXT PRIMARY KEY,
+    user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS networks (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    cidr TEXT NOT NULL UNIQUE,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS devices (
+    id SERIAL PRIMARY KEY,
+    device_key TEXT UNIQUE NOT NULL,
+    mac TEXT,
+    ip TEXT NOT NULL,
+    hostname TEXT,
+    vendor TEXT,
+    alias TEXT,
+    network_id INT REFERENCES networks(id) ON DELETE SET NULL,
+    first_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS presence (
+    id BIGSERIAL PRIMARY KEY,
+    device_id INT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    start_ts TIMESTAMPTZ NOT NULL,
+    end_ts TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS presence_dev_idx ON presence(device_id, end_ts DESC);
+CREATE INDEX IF NOT EXISTS presence_time_idx ON presence(start_ts, end_ts);
+CREATE INDEX IF NOT EXISTS presence_end_idx ON presence(end_ts);
+CREATE TABLE IF NOT EXISTS scans (
+    id BIGSERIAL PRIMARY KEY,
+    network_id INT REFERENCES networks(id) ON DELETE CASCADE,
+    ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+    online_count INT NOT NULL,
+    duration_ms INT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS scans_ts_idx ON scans(ts);
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS note TEXT;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS watch BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS ping BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS state_online BOOLEAN;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS approved BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS ping_fail INT NOT NULL DEFAULT 0;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS ping_down BOOLEAN NOT NULL DEFAULT FALSE;
+-- extra keys (e.g. rotating random MACs) that were merged into a device
+CREATE TABLE IF NOT EXISTS device_aliases (
+    device_key TEXT PRIMARY KEY,
+    device_id INT NOT NULL REFERENCES devices(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS ping_results (
+    id BIGSERIAL PRIMARY KEY,
+    device_id INT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+    rtt_ms DOUBLE PRECISION
+);
+CREATE INDEX IF NOT EXISTS ping_dev_ts_idx ON ping_results(device_id, ts);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#;
+
+fn hash_password(pw: &str) -> String {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default().hash_password(pw.as_bytes(), &salt).unwrap().to_string()
+}
+fn verify_password(pw: &str, hash: &str) -> bool {
+    PasswordHash::new(hash)
+        .map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Settings {
+    scan_interval: i64,
+    offline_after_misses: i64,
+    retention_days: i64,
+    ping_interval: i64,
+    ping_fail_threshold: i64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { scan_interval: 60, offline_after_misses: 3, retention_days: 365, ping_interval: 30, ping_fail_threshold: 3 }
+    }
+}
+
+impl Settings {
+    /// seconds after the last sighting during which a device is still considered connected
+    fn grace(&self) -> i64 {
+        self.scan_interval * self.offline_after_misses + 15
+    }
+}
+
+/// All settings in a single query; missing / invalid values fall back to defaults.
+async fn load_settings(db: &PgPool) -> Settings {
+    let mut s = Settings::default();
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings").fetch_all(db).await.unwrap_or_default();
+    for (k, v) in rows {
+        let Ok(v) = v.parse::<i64>() else { continue };
+        match k.as_str() {
+            "scan_interval" => s.scan_interval = v,
+            "offline_after_misses" => s.offline_after_misses = v,
+            "retention_days" => s.retention_days = v,
+            "ping_interval" => s.ping_interval = v,
+            "ping_fail_threshold" => s.ping_fail_threshold = v,
+            _ => {}
+        }
+    }
+    s
+}
+
+/// seconds after the last sighting during which a device is still considered connected
+async fn grace_secs(db: &PgPool) -> i64 {
+    load_settings(db).await.grace()
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let tz = std::env::var("APP_TZ").unwrap_or_else(|_| "Europe/Bratislava".into());
+    let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8011".into());
+
+    // the DB container may still be starting -> retry instead of crashing
+    let mut attempt = 0;
+    let db = loop {
+        match connect_db(&url, &tz).await {
+            Ok(db) => break db,
+            Err(e) if attempt < 30 => {
+                attempt += 1;
+                tracing::warn!("DB connect failed ({e}), retry {attempt}/30 in 2 s");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(e) => panic!("DB connect: {e}"),
+        }
+    };
+
+    init_db(&db).await.expect("schema");
+
+    let log_file = std::env::var("LOG_FILE").unwrap_or_else(|_| "/data/events.log".into());
+    let state = AppState::new(db, EventLog::new(log_file));
+    state.log.write("SYSTEM", "Devices Monitor started");
+    tokio::spawn(scanner_loop(state.clone()));
+    tokio::spawn(pinger_loop(state.clone()));
+    let app = build_app(state);
+
+    let listener = tokio::net::TcpListener::bind(&bind).await.unwrap();
+    tracing::info!("listening on {bind}");
+    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await.unwrap();
+    tracing::info!("shut down");
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async { let _ = tokio::signal::ctrl_c().await; };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+/// Connection pool. JIT is disabled: our small analytical queries get bad row estimates
+/// (generate_series) and JIT compilation then costs ~250 ms per query while execution takes ~10 ms.
+async fn connect_db(url: &str, tz: &str) -> Result<PgPool, sqlx::Error> {
+    let tz = tz.replace('\'', "");
+    PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_connect(move |conn, _| {
+            let tz = tz.clone();
+            Box::pin(async move {
+                conn.execute(format!("SET TIME ZONE '{tz}'; SET jit = off;").as_str()).await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await
+}
+
+async fn init_db(db: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(SCHEMA).execute(db).await?;
+
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users").fetch_one(db).await?;
+    if users == 0 {
+        sqlx::query("INSERT INTO users(username,password_hash) VALUES('admin',$1)")
+            .bind(hash_password("admin"))
+            .execute(db)
+            .await?;
+        tracing::info!("created default user admin/admin");
+    }
+    let nets: i64 = sqlx::query_scalar("SELECT count(*) FROM networks").fetch_one(db).await?;
+    if nets == 0 {
+        sqlx::query("INSERT INTO networks(name,cidr) VALUES('Home network','192.168.1.0/24')")
+            .execute(db)
+            .await?;
+    }
+    sqlx::query("INSERT INTO settings(key,value) VALUES('scan_interval','60'),('offline_after_misses','3'),('ping_interval','30'),('ping_fail_threshold','3') ON CONFLICT DO NOTHING")
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+fn build_app(state: AppState) -> Router {
+    let protected = Router::new()
+        .route("/api/me", get(me))
+        .route("/api/logout", post(logout))
+        .route("/api/password", post(change_password))
+        .route("/api/networks", get(list_networks).post(create_network))
+        .route("/api/networks/:id", put(update_network).delete(delete_network))
+        .route("/api/devices", get(list_devices))
+        .route("/api/devices/:id", put(update_device).delete(delete_device))
+        .route("/api/devices/:id/history", get(device_history))
+        .route("/api/devices/:id/sessions", get(device_sessions))
+        .route("/api/devices/:id/wake", post(wake_device))
+        .route("/api/devices/:id/timeline", get(device_timeline))
+        .route("/api/devices/:id/merge", post(merge_device))
+        .route("/api/devices/approve", post(approve_devices))
+        .route("/api/devices/:id/ping", get(device_ping))
+        .route("/api/export.csv", get(export_csv))
+        .route("/api/log", get(read_log))
+        .route("/api/log/download", get(download_log))
+        .route("/api/stats", get(stats))
+        .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/scan", post(trigger_scan))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    Router::new()
+        .route("/", get(|| async { Html(include_str!("../static/index.html")) }))
+        .route("/api/login", post(login))
+        .merge(protected)
+        .with_state(state)
+}
+
+// ---------------- auth ----------------
+
+#[derive(Clone)]
+struct CurrentUser {
+    id: i32,
+    username: String,
+}
+
+async fn require_auth(State(st): State<AppState>, jar: CookieJar, mut req: Request, next: Next) -> Response {
+    if let Some(c) = jar.get("sid") {
+        if let Ok(Some(row)) = sqlx::query(
+            "SELECT u.id, u.username FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.token=$1 AND s.expires_at > now()",
+        )
+        .bind(c.value())
+        .fetch_optional(&st.db)
+        .await
+        {
+            req.extensions_mut().insert(CurrentUser { id: row.get(0), username: row.get(1) });
+            return next.run(req).await;
+        }
+    }
+    AppError(StatusCode::UNAUTHORIZED, "Not signed in".into()).into_response()
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+async fn login(State(st): State<AppState>, jar: CookieJar, Json(r): Json<LoginReq>) -> Result<(CookieJar, Json<Value>), AppError> {
+    let row = sqlx::query("SELECT id, password_hash FROM users WHERE username=$1")
+        .bind(&r.username)
+        .fetch_optional(&st.db)
+        .await?;
+    // argon2 verification is CPU heavy (~50 ms): run it off the async worker threads
+    let ok = match row.as_ref() {
+        Some(row) => {
+            let (pw, hash): (String, String) = (r.password.clone(), row.get(1));
+            tokio::task::spawn_blocking(move || verify_password(&pw, &hash)).await.unwrap_or(false)
+        }
+        None => false,
+    };
+    if !ok {
+        // slow down password guessing
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        return Err(AppError(StatusCode::UNAUTHORIZED, "Invalid username or password".into()));
+    }
+    let row = row.unwrap();
+    let token: String = rand::thread_rng().sample_iter(&Alphanumeric).take(48).map(char::from).collect();
+    sqlx::query("DELETE FROM auth_sessions WHERE expires_at < now()").execute(&st.db).await?;
+    sqlx::query("INSERT INTO auth_sessions(token,user_id,expires_at) VALUES($1,$2, now() + interval '30 days')")
+        .bind(&token)
+        .bind(row.get::<i32, _>(0))
+        .execute(&st.db)
+        .await?;
+    let cookie = Cookie::build(("sid", token))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .max_age(time_days(30))
+        .build();
+    Ok((jar.add(cookie), Json(json!({"ok": true}))))
+}
+
+fn time_days(d: i64) -> time::Duration {
+    time::Duration::days(d)
+}
+
+async fn logout(State(st): State<AppState>, jar: CookieJar) -> Result<(CookieJar, Json<Value>), AppError> {
+    if let Some(c) = jar.get("sid") {
+        sqlx::query("DELETE FROM auth_sessions WHERE token=$1").bind(c.value()).execute(&st.db).await?;
+    }
+    Ok((jar.remove(Cookie::build("sid").path("/")), Json(json!({"ok": true}))))
+}
+
+async fn me(axum::Extension(u): axum::Extension<CurrentUser>) -> Json<Value> {
+    Json(json!({"username": u.username}))
+}
+
+#[derive(Deserialize)]
+struct PwReq {
+    old_password: String,
+    new_password: String,
+}
+
+async fn change_password(State(st): State<AppState>, axum::Extension(u): axum::Extension<CurrentUser>, Json(r): Json<PwReq>) -> ApiResult {
+    let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id=$1").bind(u.id).fetch_one(&st.db).await?;
+    if !verify_password(&r.old_password, &hash) {
+        return Err(bad("Current password is incorrect"));
+    }
+    if r.new_password.chars().count() < 4 {
+        return Err(bad("New password must be at least 4 characters"));
+    }
+    sqlx::query("UPDATE users SET password_hash=$1 WHERE id=$2")
+        .bind(hash_password(&r.new_password))
+        .bind(u.id)
+        .execute(&st.db)
+        .await?;
+    Ok(Json(json!({"ok": true})).into_response())
+}
+
+// ---------------- networks ----------------
+
+#[derive(Deserialize)]
+struct NetReq {
+    name: String,
+    cidr: String,
+    enabled: Option<bool>,
+}
+
+fn validate_cidr(c: &str) -> Result<String, AppError> {
+    let net: ipnet::Ipv4Net = c.trim().parse().map_err(|_| bad("Invalid network range (e.g. 192.168.1.0/24)"))?;
+    if net.prefix_len() < 16 {
+        return Err(bad("Range is too large (minimum /16)"));
+    }
+    Ok(net.trunc().to_string())
+}
+
+async fn list_networks(State(st): State<AppState>) -> ApiResult {
+    let g = grace_secs(&st.db).await;
+    let rows = sqlx::query(
+        "SELECT n.id, n.name, n.cidr, n.enabled,
+           (SELECT count(*) FROM devices d WHERE d.network_id=n.id) AS total,
+           (SELECT count(*) FROM devices d WHERE d.network_id=n.id AND d.last_seen > now() - make_interval(secs => $1)) AS online,
+           (SELECT max(ts) FROM scans s WHERE s.network_id=n.id) AS last_scan
+         FROM networks n ORDER BY n.id",
+    )
+    .bind(g as f64)
+    .fetch_all(&st.db)
+    .await?;
+    let v: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({"id": r.get::<i32,_>(0), "name": r.get::<String,_>(1), "cidr": r.get::<String,_>(2),
+                   "enabled": r.get::<bool,_>(3), "total": r.get::<i64,_>(4), "online": r.get::<i64,_>(5),
+                   "last_scan": r.get::<Option<DateTime<Utc>>,_>(6)})
+        })
+        .collect();
+    Ok(Json(v).into_response())
+}
+
+async fn create_network(State(st): State<AppState>, Json(r): Json<NetReq>) -> ApiResult {
+    let cidr = validate_cidr(&r.cidr)?;
+    let name = if r.name.trim().is_empty() { cidr.clone() } else { r.name.trim().to_string() };
+    let res = sqlx::query("INSERT INTO networks(name,cidr,enabled) VALUES($1,$2,$3) ON CONFLICT (cidr) DO NOTHING")
+        .bind(name)
+        .bind(&cidr)
+        .bind(r.enabled.unwrap_or(true))
+        .execute(&st.db)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(bad("This network already exists"));
+    }
+    st.scan_now.notify_one();
+    Ok(Json(json!({"ok": true})).into_response())
+}
+
+async fn update_network(State(st): State<AppState>, Path(id): Path<i32>, Json(r): Json<NetReq>) -> ApiResult {
+    let cidr = validate_cidr(&r.cidr)?;
+    sqlx::query("UPDATE networks SET name=$1, cidr=$2, enabled=$3 WHERE id=$4")
+        .bind(r.name.trim())
+        .bind(cidr)
+        .bind(r.enabled.unwrap_or(true))
+        .bind(id)
+        .execute(&st.db)
+        .await
+        .map_err(|_| bad("Could not save network (duplicate range?)"))?;
+    Ok(Json(json!({"ok": true})).into_response())
+}
+
+async fn delete_network(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
+    sqlx::query("DELETE FROM networks WHERE id=$1").bind(id).execute(&st.db).await?;
+    Ok(Json(json!({"ok": true})).into_response())
+}
+
+// ---------------- devices ----------------
+
+const PERIOD_SQL: &str = "(CASE $2::text
+    WHEN 'day' THEN date_trunc('day', now())
+    WHEN 'week' THEN date_trunc('week', now())
+    WHEN 'month' THEN date_trunc('month', now())
+    WHEN 'year' THEN date_trunc('year', now())
+    WHEN '24h' THEN now() - interval '24 hours'
+    WHEN '7d' THEN now() - interval '7 days'
+    WHEN '30d' THEN now() - interval '30 days'
+    ELSE 'epoch'::timestamptz END)";
+
+fn norm_period(p: Option<String>) -> String {
+    match p.as_deref() {
+        Some(x @ ("day" | "week" | "month" | "year" | "24h" | "7d" | "30d" | "all")) => x.to_string(),
+        _ => "day".into(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DevQuery {
+    period: Option<String>,
+    network: Option<i32>,
+}
+
+async fn list_devices(State(st): State<AppState>, Query(q): Query<DevQuery>) -> ApiResult {
+    let period = norm_period(q.period);
+    let v = fetch_devices(&st.db, &period, q.network).await?;
+    Ok(Json(json!({"period": period, "devices": v})).into_response())
+}
+
+async fn fetch_devices(db: &PgPool, period: &str, network: Option<i32>) -> Result<Vec<Value>, AppError> {
+    let g = grace_secs(db).await;
+    let sql = format!(
+        "WITH ps AS (SELECT {PERIOD_SQL} AS s)
+         SELECT d.id, d.mac, d.ip, d.hostname, d.vendor, d.alias, d.network_id, n.name,
+                d.first_seen, d.last_seen,
+                d.last_seen > now() - make_interval(secs => $1) AS online,
+                COALESCE((SELECT SUM(EXTRACT(EPOCH FROM (LEAST(p.end_ts, now()) - GREATEST(p.start_ts, ps.s))))
+                          FROM presence p WHERE p.device_id=d.id AND p.end_ts > ps.s), 0)::float8 AS secs,
+                (SELECT p.start_ts FROM presence p WHERE p.device_id=d.id ORDER BY p.end_ts DESC LIMIT 1) AS cur_start,
+                d.note, d.watch, d.ping, d.approved, d.ping_down,
+                ARRAY(SELECT substr(a.device_key, 5) FROM device_aliases a WHERE a.device_id=d.id AND a.device_key LIKE 'mac:%' ORDER BY 1) AS extra_macs
+         FROM devices d CROSS JOIN ps LEFT JOIN networks n ON n.id=d.network_id
+         WHERE ($3::int IS NULL OR d.network_id=$3)
+         ORDER BY online DESC, secs DESC, d.ip"
+    );
+    let rows = sqlx::query(&sql).bind(g as f64).bind(period).bind(network).fetch_all(db).await?;
+    let v: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let online: bool = r.get(10);
+            json!({
+                "id": r.get::<i32,_>(0), "mac": r.get::<Option<String>,_>(1), "ip": r.get::<String,_>(2),
+                "hostname": r.get::<Option<String>,_>(3), "vendor": r.get::<Option<String>,_>(4),
+                "alias": r.get::<Option<String>,_>(5), "network_id": r.get::<Option<i32>,_>(6),
+                "network": r.get::<Option<String>,_>(7), "first_seen": r.get::<DateTime<Utc>,_>(8),
+                "last_seen": r.get::<DateTime<Utc>,_>(9), "online": online,
+                "connected_secs": r.get::<f64,_>(11),
+                "note": r.get::<Option<String>,_>(13),
+                "watch": r.get::<bool,_>(14), "ping": r.get::<bool,_>(15),
+                "approved": r.get::<bool,_>(16), "ping_down": r.get::<bool,_>(17),
+                "extra_macs": r.get::<Vec<String>,_>(18),
+                "random_mac": r.get::<Option<String>,_>(1).as_deref().map(is_random_mac).unwrap_or(false),
+                "online_since": if online { r.get::<Option<DateTime<Utc>>,_>(12) } else { None },
+            })
+        })
+        .collect();
+    Ok(v)
+}
+
+#[derive(Deserialize)]
+struct DevUpdate {
+    alias: Option<String>,
+    note: Option<String>,
+    watch: Option<bool>,
+    ping: Option<bool>,
+    approved: Option<bool>,
+}
+
+async fn update_device(State(st): State<AppState>, Path(id): Path<i32>, Json(r): Json<DevUpdate>) -> ApiResult {
+    // name + note live on the device row, which is keyed by MAC address -> they follow the device across IP changes.
+    // Only fields present in the request are changed; an empty string clears alias/note.
+    let clean = |v: String| Some(v.trim().to_string()).filter(|a| !a.is_empty());
+    if let Some(a) = r.alias {
+        sqlx::query("UPDATE devices SET alias=$1 WHERE id=$2").bind(clean(a)).bind(id).execute(&st.db).await?;
+    }
+    if let Some(n) = r.note {
+        sqlx::query("UPDATE devices SET note=$1 WHERE id=$2").bind(clean(n)).bind(id).execute(&st.db).await?;
+    }
+    if let Some(w) = r.watch {
+        // remember the current state so that only subsequent changes are logged
+        let g = grace_secs(&st.db).await;
+        sqlx::query(
+            "UPDATE devices SET watch=$1,
+               state_online = CASE WHEN $1 THEN last_seen > now() - make_interval(secs => $2) ELSE NULL END
+             WHERE id=$3 AND watch IS DISTINCT FROM $1",
+        )
+        .bind(w)
+        .bind(g as f64)
+        .bind(id)
+        .execute(&st.db)
+        .await?;
+    }
+    if let Some(p) = r.ping {
+        sqlx::query("UPDATE devices SET ping=$1, ping_fail=0, ping_down=FALSE WHERE id=$2").bind(p).bind(id).execute(&st.db).await?;
+    }
+    if let Some(a) = r.approved {
+        sqlx::query("UPDATE devices SET approved=$1 WHERE id=$2").bind(a).bind(id).execute(&st.db).await?;
+    }
+    Ok(Json(json!({"ok": true})).into_response())
+}
+
+async fn delete_device(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
+    sqlx::query("DELETE FROM devices WHERE id=$1").bind(id).execute(&st.db).await?;
+    Ok(Json(json!({"ok": true})).into_response())
+}
+
+#[derive(Deserialize)]
+struct HistQuery {
+    group: Option<String>,
+}
+
+async fn device_history(State(st): State<AppState>, Path(id): Path<i32>, Query(q): Query<HistQuery>) -> ApiResult {
+    let (unit, span) = match q.group.as_deref() {
+        Some("hour") => ("hour", "23 hours"),
+        Some("week") => ("week", "11 weeks"),
+        Some("month") => ("month", "11 months"),
+        _ => ("day", "29 days"),
+    };
+    let rows = sqlx::query(
+        "WITH b AS (SELECT s, s + ('1 ' || $2)::interval AS e
+                    FROM generate_series(date_trunc($2, now() - $3::interval), date_trunc($2, now()), ('1 ' || $2)::interval) s)
+         SELECT b.s, COALESCE(SUM(CASE WHEN p.id IS NULL THEN 0 ELSE GREATEST(0, EXTRACT(EPOCH FROM (LEAST(p.end_ts, b.e, now()) - GREATEST(p.start_ts, b.s)))) END), 0)::float8
+         FROM b LEFT JOIN presence p ON p.device_id=$1 AND p.start_ts < b.e AND p.end_ts > b.s
+         GROUP BY b.s ORDER BY b.s",
+    )
+    .bind(id)
+    .bind(unit)
+    .bind(span)
+    .fetch_all(&st.db)
+    .await?;
+    let v: Vec<Value> = rows
+        .iter()
+        .map(|r| json!({"t": r.get::<DateTime<Utc>,_>(0), "secs": r.get::<f64,_>(1).max(0.0)}))
+        .collect();
+    Ok(Json(json!({"group": unit, "buckets": v})).into_response())
+}
+
+async fn device_sessions(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
+    let rows = sqlx::query("SELECT start_ts, end_ts FROM presence WHERE device_id=$1 ORDER BY end_ts DESC LIMIT 50")
+        .bind(id)
+        .fetch_all(&st.db)
+        .await?;
+    let v: Vec<Value> = rows
+        .iter()
+        .map(|r| json!({"start": r.get::<DateTime<Utc>,_>(0), "end": r.get::<DateTime<Utc>,_>(1)}))
+        .collect();
+    Ok(Json(v).into_response())
+}
+
+// ---------------- wake-on-lan ----------------
+
+/// Wake-on-LAN magic packet: 6x 0xFF followed by the MAC repeated 16 times
+fn magic_packet(mac: &str) -> Option<Vec<u8>> {
+    let parts: Vec<&str> = mac.split(|c| c == ':' || c == '-').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let bytes = parts
+        .iter()
+        .map(|h| if h.len() == 2 { u8::from_str_radix(h, 16).ok() } else { None })
+        .collect::<Option<Vec<u8>>>()?;
+    let mut pkt = vec![0xFFu8; 6];
+    for _ in 0..16 {
+        pkt.extend_from_slice(&bytes);
+    }
+    Some(pkt)
+}
+
+async fn wake_device(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
+    let row = sqlx::query("SELECT d.mac, n.cidr FROM devices d LEFT JOIN networks n ON n.id=d.network_id WHERE d.id=$1")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "Device not found".into()))?;
+    let mac: Option<String> = row.get(0);
+    let mac = mac.ok_or_else(|| bad("Device has no known MAC address"))?;
+    let pkt = magic_packet(&mac).ok_or_else(|| bad("Invalid MAC address"))?;
+    let mut targets = vec!["255.255.255.255".to_string()];
+    if let Some(net) = row.get::<Option<String>, _>(1).and_then(|c| c.parse::<ipnet::Ipv4Net>().ok()) {
+        targets.push(net.broadcast().to_string());
+    }
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.map_err(|e| bad(&e.to_string()))?;
+    sock.set_broadcast(true).map_err(|e| bad(&e.to_string()))?;
+    let mut sent = 0;
+    for t in &targets {
+        for port in [9u16, 7] {
+            if sock.send_to(&pkt, (t.as_str(), port)).await.is_ok() {
+                sent += 1;
+            }
+        }
+    }
+    if sent == 0 {
+        return Err(bad("Could not send Wake-on-LAN packet"));
+    }
+    tracing::info!("WoL sent to {mac} via {targets:?}");
+    Ok(Json(json!({"ok": true, "mac": mac})).into_response())
+}
+
+// ---------------- stats ----------------
+
+#[derive(Deserialize)]
+struct StatsQuery {
+    period: Option<String>,
+    network: Option<i32>,
+}
+
+async fn stats(State(st): State<AppState>, Query(q): Query<StatsQuery>) -> ApiResult {
+    let g = grace_secs(&st.db).await;
+    let period = norm_period(q.period);
+    let net = q.network;
+
+    let row = sqlx::query(
+        "SELECT count(*),
+                count(*) FILTER (WHERE last_seen > now() - make_interval(secs => $1)),
+                count(*) FILTER (WHERE first_seen > date_trunc('day', now())),
+                count(*) FILTER (WHERE first_seen > now() - interval '7 days'),
+                count(*) FILTER (WHERE NOT approved)
+         FROM devices WHERE ($2::int IS NULL OR network_id=$2)",
+    )
+    .bind(g as f64)
+    .bind(net)
+    .fetch_one(&st.db)
+    .await?;
+
+    let top_sql = format!(
+        "WITH ps AS (SELECT {PERIOD_SQL} AS s)
+         SELECT d.id, COALESCE(d.alias, d.hostname, d.ip),
+                SUM(EXTRACT(EPOCH FROM (LEAST(p.end_ts, now()) - GREATEST(p.start_ts, ps.s))))::float8 AS secs
+         FROM presence p JOIN devices d ON d.id=p.device_id CROSS JOIN ps
+         WHERE p.end_ts > ps.s AND ($1::int IS NULL OR d.network_id=$1)
+         GROUP BY d.id ORDER BY secs DESC LIMIT 15"
+    );
+    let top = sqlx::query(&top_sql).bind(net).bind(&period).fetch_all(&st.db).await?;
+    let top: Vec<Value> = top
+        .iter()
+        .map(|r| json!({"id": r.get::<i32,_>(0), "name": r.get::<String,_>(1), "secs": r.get::<f64,_>(2)}))
+        .collect();
+
+    // online devices over the last 24h (avg per hour, summed across networks per scan round)
+    let timeline = sqlx::query(
+        "WITH h AS (SELECT generate_series(date_trunc('hour', now() - interval '23 hours'), date_trunc('hour', now()), interval '1 hour') AS s)
+         SELECT h.s, COALESCE(AVG(x.c), 0)::float8, COALESCE(MAX(x.c), 0)::float8
+         FROM h LEFT JOIN (
+            -- one value per scan round: MAX per network & minute (a manual scan-now in the same minute
+            -- must not be counted twice), then summed across networks
+            SELECT m, SUM(c) AS c FROM (
+                SELECT date_trunc('minute', ts) AS m, network_id, MAX(online_count) AS c FROM scans
+                WHERE ts > now() - interval '25 hours' AND ($1::int IS NULL OR network_id=$1) GROUP BY 1, 2) y
+            GROUP BY m
+         ) x ON x.m >= h.s AND x.m < h.s + interval '1 hour'
+         GROUP BY h.s ORDER BY h.s",
+    )
+    .bind(net)
+    .fetch_all(&st.db)
+    .await?;
+    let timeline: Vec<Value> = timeline
+        .iter()
+        .map(|r| json!({"t": r.get::<DateTime<Utc>,_>(0), "avg": r.get::<f64,_>(1), "max": r.get::<f64,_>(2)}))
+        .collect();
+
+    // daily: distinct devices seen and total connected hours, last 30 days
+    let daily = sqlx::query(
+        // each session of the last 30 days is split into the days it touches (LATERAL), then grouped by day;
+        // avoids a range join of every day against the whole presence history
+        "WITH x AS (
+            SELECT p.device_id, d0 AS day,
+                   GREATEST(0, EXTRACT(EPOCH FROM (LEAST(p.end_ts, d0 + interval '1 day', now()) - GREATEST(p.start_ts, d0)))) AS secs
+            FROM presence p JOIN devices d ON d.id=p.device_id
+            CROSS JOIN LATERAL generate_series(
+                date_trunc('day', GREATEST(p.start_ts, date_trunc('day', now() - interval '29 days'))),
+                date_trunc('day', LEAST(p.end_ts, now())), interval '1 day') d0
+            WHERE p.end_ts > date_trunc('day', now() - interval '29 days') AND ($1::int IS NULL OR d.network_id=$1))
+         SELECT b.s, COUNT(DISTINCT x.device_id), COALESCE(SUM(x.secs), 0)::float8
+         FROM generate_series(date_trunc('day', now() - interval '29 days'), date_trunc('day', now()), interval '1 day') b(s)
+         LEFT JOIN x ON x.day = b.s
+         GROUP BY b.s ORDER BY b.s",
+    )
+    .bind(net)
+    .fetch_all(&st.db)
+    .await?;
+    let daily: Vec<Value> = daily
+        .iter()
+        .map(|r| json!({"t": r.get::<DateTime<Utc>,_>(0), "devices": r.get::<i64,_>(1), "secs": r.get::<f64,_>(2)}))
+        .collect();
+
+    // activity by hour of day (last 30 days): avg online devices
+    let hours = by_hour(&st, net).await?;
+
+    let vendors = sqlx::query(
+        "SELECT COALESCE(NULLIF(vendor,''), 'Unknown'), count(*) FROM devices WHERE ($1::int IS NULL OR network_id=$1)
+         GROUP BY 1 ORDER BY 2 DESC LIMIT 10",
+    )
+    .bind(net)
+    .fetch_all(&st.db)
+    .await?;
+    let vendors: Vec<Value> = vendors.iter().map(|r| json!({"name": r.get::<String,_>(0), "count": r.get::<i64,_>(1)})).collect();
+
+    let last_scan: Option<DateTime<Utc>> = sqlx::query_scalar("SELECT max(ts) FROM scans").fetch_one(&st.db).await?;
+
+    Ok(Json(json!({
+        "period": period,
+        "total": row.get::<i64,_>(0), "online": row.get::<i64,_>(1),
+        "new_today": row.get::<i64,_>(2), "new_week": row.get::<i64,_>(3), "unknown": row.get::<i64,_>(4),
+        "top": top, "timeline": timeline, "daily": daily, "by_hour": hours, "vendors": vendors,
+        "last_scan": last_scan,
+    }))
+    .into_response())
+}
+
+/// Average online devices per hour of day over 30 days (cached for BY_HOUR_TTL, it changes slowly).
+async fn by_hour(st: &AppState, net: Option<i32>) -> Result<Vec<f64>, AppError> {
+    if let Some((t, v)) = st.by_hour_cache.lock().unwrap().get(&net) {
+        if t.elapsed() < BY_HOUR_TTL {
+            return Ok(v.clone());
+        }
+    }
+    let rows = sqlx::query(
+        "SELECT EXTRACT(HOUR FROM m)::int, AVG(c)::float8 FROM (
+            SELECT m, SUM(c) AS c FROM (
+                SELECT date_trunc('minute', ts) AS m, network_id, MAX(online_count) AS c FROM scans
+                WHERE ts > now() - interval '30 days' AND ($1::int IS NULL OR network_id=$1) GROUP BY 1, 2) y
+            GROUP BY m) x
+         GROUP BY 1 ORDER BY 1",
+    )
+    .bind(net)
+    .fetch_all(&st.db)
+    .await?;
+    let mut hours = vec![0f64; 24];
+    for r in &rows {
+        hours[r.get::<i32, _>(0) as usize] = r.get::<f64, _>(1);
+    }
+    st.by_hour_cache.lock().unwrap().insert(net, (std::time::Instant::now(), hours.clone()));
+    Ok(hours)
+}
+
+// ---------------- settings ----------------
+
+async fn get_settings(State(st): State<AppState>) -> ApiResult {
+    let cfg = load_settings(&st.db).await;
+    Ok(Json(json!({
+        "scan_interval": cfg.scan_interval,
+        "offline_after_misses": cfg.offline_after_misses,
+        "retention_days": cfg.retention_days,
+        "ping_interval": cfg.ping_interval,
+        "ping_fail_threshold": cfg.ping_fail_threshold,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct SettingsReq {
+    scan_interval: i64,
+    offline_after_misses: i64,
+    retention_days: i64,
+    ping_interval: Option<i64>,
+    ping_fail_threshold: Option<i64>,
+}
+
+async fn put_settings(State(st): State<AppState>, Json(r): Json<SettingsReq>) -> ApiResult {
+    if !(15..=3600).contains(&r.scan_interval) {
+        return Err(bad("Scan interval must be 15–3600 s"));
+    }
+    if !(1..=20).contains(&r.offline_after_misses) {
+        return Err(bad("Missed scans must be 1–20"));
+    }
+    if !(7..=3650).contains(&r.retention_days) {
+        return Err(bad("Retention must be 7–3650 days"));
+    }
+    let ping_fail_threshold = r.ping_fail_threshold.unwrap_or(3);
+    if !(1..=100).contains(&ping_fail_threshold) {
+        return Err(bad("Ping failure threshold must be 1–100"));
+    }
+    let ping_interval = r.ping_interval.unwrap_or(30);
+    if !(5..=3600).contains(&ping_interval) {
+        return Err(bad("Ping interval must be 5–3600 s"));
+    }
+    for (k, v) in [
+        ("scan_interval", r.scan_interval),
+        ("offline_after_misses", r.offline_after_misses),
+        ("retention_days", r.retention_days),
+        ("ping_interval", ping_interval),
+        ("ping_fail_threshold", ping_fail_threshold),
+    ] {
+        sqlx::query("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value")
+            .bind(k)
+            .bind(v.to_string())
+            .execute(&st.db)
+            .await?;
+    }
+    st.by_hour_cache.lock().unwrap().clear();
+    st.scan_now.notify_one();
+    Ok(Json(json!({"ok": true})).into_response())
+}
+
+async fn trigger_scan(State(st): State<AppState>) -> ApiResult {
+    st.scan_now.notify_one();
+    Ok(Json(json!({"ok": true})).into_response())
+}
+
+// ---------------- scanner ----------------
+
+#[derive(Debug, Clone)]
+struct Host {
+    ip: String,
+    mac: Option<String>,
+    vendor: Option<String>,
+    hostname: Option<String>,
+}
+
+async fn run_nmap(cidr: &str) -> Result<Vec<Host>, String> {
+    let child = tokio::process::Command::new("nmap")
+        .args(["-sn", "-T3", "--max-retries", "1", "--max-rate", "50", "--max-parallelism", "16", "--host-timeout", "30s", "-oX", "-", cidr])
+        .kill_on_drop(true)
+        .output();
+    // a hung nmap must never stop the scanner loop
+    let out = tokio::time::timeout(NMAP_TIMEOUT, child)
+        .await
+        .map_err(|_| format!("nmap timed out after {} s", NMAP_TIMEOUT.as_secs()))?
+        .map_err(|e| format!("nmap spawn: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("nmap failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    parse_nmap_xml(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_nmap_xml(xml: &str) -> Result<Vec<Host>, String> {
+    let opts = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    let doc = roxmltree::Document::parse_with_options(xml, opts).map_err(|e| format!("xml: {e}"))?;
+    let mut hosts = vec![];
+    for h in doc.descendants().filter(|n| n.has_tag_name("host")) {
+        let up = h.children().any(|c| c.has_tag_name("status") && c.attribute("state") == Some("up"));
+        if !up {
+            continue;
+        }
+        let mut host = Host { ip: String::new(), mac: None, vendor: None, hostname: None };
+        for a in h.children().filter(|c| c.has_tag_name("address")) {
+            match a.attribute("addrtype") {
+                Some("ipv4") => host.ip = a.attribute("addr").unwrap_or_default().to_string(),
+                Some("mac") => {
+                    host.mac = a.attribute("addr").map(|s| s.to_uppercase());
+                    host.vendor = a.attribute("vendor").map(String::from);
+                }
+                _ => {}
+            }
+        }
+        host.hostname = h
+            .descendants()
+            .find(|c| c.has_tag_name("hostname"))
+            .and_then(|c| c.attribute("name"))
+            .map(String::from);
+        if !host.ip.is_empty() {
+            hosts.push(host);
+        }
+    }
+    Ok(hosts)
+}
+
+async fn scan_network(db: &PgPool, log: &EventLog, net_id: i32, cidr: &str, grace: i64) -> Result<usize, String> {
+    let t0 = std::time::Instant::now();
+    let hosts = run_nmap(cidr).await?;
+    record_scan(db, log, net_id, &hosts, grace, Utc::now(), t0.elapsed().as_millis() as i32).await
+}
+
+/// Store one scan result: upsert devices (keyed by MAC, IP may change) and extend/open presence sessions.
+async fn record_scan(pool: &PgPool, log: &EventLog, net_id: i32, hosts: &[Host], grace: i64, now: DateTime<Utc>, duration_ms: i32) -> Result<usize, String> {
+    let e = |e: sqlx::Error| e.to_string();
+    // one transaction per scan: a single commit instead of ~4 per host, and no half-written scans
+    let mut tx = pool.begin().await.map_err(e)?;
+    let db = &mut *tx;
+    let mut events: Vec<(&str, String)> = vec![];
+    for h in hosts {
+        // the scanning host itself has no MAC in nmap output -> key by IP
+        let key = match &h.mac {
+            Some(m) => format!("mac:{m}"),
+            None => format!("ip:{}", h.ip),
+        };
+        let merged_into: Option<i32> = sqlx::query_scalar("SELECT device_id FROM device_aliases WHERE device_key=$1")
+            .bind(&key)
+            .fetch_optional(&mut *db)
+            .await
+            .map_err(e)?;
+        let row = if let Some(target) = merged_into {
+            // key was merged into another device (e.g. rotating random MAC) -> update that device
+            sqlx::query(
+                "UPDATE devices SET ip=$2, hostname=COALESCE($3, hostname), network_id=$4, last_seen=$5 WHERE id=$1
+                 RETURNING id, FALSE AS inserted, watch, state_online, COALESCE(alias, hostname, ip)",
+            )
+            .bind(target)
+            .bind(&h.ip)
+            .bind(&h.hostname)
+            .bind(net_id)
+            .bind(now)
+            .fetch_one(&mut *db)
+            .await
+            .map_err(e)?
+        } else {
+            sqlx::query(
+            "INSERT INTO devices(device_key, mac, ip, hostname, vendor, network_id, first_seen, last_seen)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$7)
+             ON CONFLICT (device_key) DO UPDATE SET ip=EXCLUDED.ip,
+                hostname=COALESCE(EXCLUDED.hostname, devices.hostname),
+                vendor=COALESCE(EXCLUDED.vendor, devices.vendor),
+                network_id=EXCLUDED.network_id, last_seen=EXCLUDED.last_seen
+             RETURNING id, (xmax = 0) AS inserted, watch, state_online, COALESCE(alias, hostname, ip)",
+        )
+        .bind(&key)
+        .bind(&h.mac)
+        .bind(&h.ip)
+        .bind(&h.hostname)
+        .bind(&h.vendor)
+        .bind(net_id)
+        .bind(now)
+        .fetch_one(&mut *db)
+        .await
+        .map_err(e)?
+        };
+        let dev_id: i32 = row.get(0);
+        let inserted: bool = row.get(1);
+        let watch: bool = row.get(2);
+        let state_online: Option<bool> = row.get(3);
+        let label: String = row.get(4);
+        if inserted {
+            events.push((
+                "NEW",
+                format!(
+                    "New device appeared: {} (IP {}, MAC {}{}{}{})",
+                    label,
+                    h.ip,
+                    h.mac.as_deref().unwrap_or("unknown"),
+                    if h.mac.as_deref().map(is_random_mac).unwrap_or(false) { ", random/private MAC" } else { "" },
+                    h.vendor.as_deref().map(|v| format!(", vendor {v}")).unwrap_or_default(),
+                    h.hostname.as_deref().map(|v| format!(", hostname {v}")).unwrap_or_default(),
+                ),
+            ));
+        }
+        if watch && state_online != Some(true) {
+            sqlx::query("UPDATE devices SET state_online=TRUE WHERE id=$1").bind(dev_id).execute(&mut *db).await.map_err(e)?;
+            events.push(("ONLINE", format!("{} connected (IP {}, MAC {})", label, h.ip, h.mac.as_deref().unwrap_or("unknown"))));
+        }
+
+        let updated = sqlx::query(
+            "UPDATE presence SET end_ts=$2 WHERE id = (
+                SELECT id FROM presence WHERE device_id=$1 ORDER BY end_ts DESC LIMIT 1)
+             AND end_ts > $2 - make_interval(secs => $3)",
+        )
+        .bind(dev_id)
+        .bind(now)
+        .bind(grace as f64)
+        .execute(&mut *db)
+        .await
+        .map_err(e)?;
+        if updated.rows_affected() == 0 {
+            sqlx::query("INSERT INTO presence(device_id,start_ts,end_ts) VALUES($1,$2,$2)")
+                .bind(dev_id)
+                .bind(now)
+                .execute(&mut *db)
+                .await
+                .map_err(e)?;
+        }
+    }
+    sqlx::query("INSERT INTO scans(network_id, ts, online_count, duration_ms) VALUES($1,$2,$3,$4)")
+        .bind(net_id)
+        .bind(now)
+        .bind(hosts.len() as i32)
+        .bind(duration_ms)
+        .execute(&mut *db)
+        .await
+        .map_err(e)?;
+    tx.commit().await.map_err(e)?;
+    // write events only after the data is committed
+    for (k, m) in events {
+        log.write(k, &m);
+    }
+    Ok(hosts.len())
+}
+
+/// Log watched devices that have not been seen within the grace period.
+async fn check_offline(db: &PgPool, log: &EventLog, grace: i64, now: DateTime<Utc>) -> Result<usize, String> {
+    let rows = sqlx::query(
+        "UPDATE devices SET state_online=FALSE
+         WHERE watch AND state_online IS TRUE AND last_seen < $1 - make_interval(secs => $2)
+         RETURNING COALESCE(alias, hostname, ip), ip, mac, last_seen",
+    )
+    .bind(now)
+    .bind(grace as f64)
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    for r in &rows {
+        let last: DateTime<Utc> = r.get(3);
+        log.write(
+            "OFFLINE",
+            &format!(
+                "{} disconnected (IP {}, MAC {}), last seen {}",
+                r.get::<String, _>(0),
+                r.get::<String, _>(1),
+                r.get::<Option<String>, _>(2).unwrap_or_else(|| "unknown".into()),
+                last.with_timezone(&chrono::Local).format("%d-%m-%Y %H:%M:%S")
+            ),
+        );
+    }
+    Ok(rows.len())
+}
+
+async fn scanner_loop(st: AppState) {
+    let mut last_cleanup = std::time::Instant::now() - Duration::from_secs(86400);
+    loop {
+        let cfg = load_settings(&st.db).await;
+        let interval = cfg.scan_interval.max(15);
+        let grace = cfg.grace();
+        match sqlx::query("SELECT id, cidr FROM networks WHERE enabled ORDER BY id").fetch_all(&st.db).await {
+            Ok(nets) => {
+                for n in nets {
+                    let (id, cidr): (i32, String) = (n.get(0), n.get(1));
+                    match scan_network(&st.db, &st.log, id, &cidr, grace).await {
+                        Ok(c) => tracing::info!("scan {cidr}: {c} hosts up"),
+                        Err(e) => tracing::error!("scan {cidr}: {e}"),
+                    }
+                }
+            }
+            Err(e) => tracing::error!("load networks: {e}"),
+        }
+        if let Err(e) = check_offline(&st.db, &st.log, grace, Utc::now()).await {
+            tracing::error!("offline check: {e}");
+        }
+        if last_cleanup.elapsed() > Duration::from_secs(3600) {
+            last_cleanup = std::time::Instant::now();
+            let days = cfg.retention_days;
+            let _ = sqlx::query("DELETE FROM presence WHERE end_ts < now() - make_interval(days => $1)").bind(days as i32).execute(&st.db).await;
+            let _ = sqlx::query("DELETE FROM scans WHERE ts < now() - make_interval(days => $1)").bind(days as i32).execute(&st.db).await;
+            let _ = sqlx::query("DELETE FROM ping_results WHERE ts < now() - make_interval(days => $1)").bind(days as i32).execute(&st.db).await;
+            let _ = sqlx::query("DELETE FROM auth_sessions WHERE expires_at < now()").execute(&st.db).await;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(interval as u64)) => {}
+            _ = st.scan_now.notified() => {}
+        }
+    }
+}
+
+// ---------------- ping monitoring ----------------
+
+/// Extract round-trip time in ms from `ping -c 1` output ("... time=1.23 ms").
+fn parse_ping_rtt(out: &str) -> Option<f64> {
+    let i = out.find("time=")? + 5;
+    let rest = &out[i..];
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+async fn ping_once(ip: &str) -> Option<f64> {
+    let child = tokio::process::Command::new("ping").args(["-c", "1", "-W", "1", "-n", ip]).kill_on_drop(true).output();
+    let out = tokio::time::timeout(PING_TIMEOUT, child).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ping_rtt(&String::from_utf8_lossy(&out.stdout))
+}
+
+async fn pinger_loop(st: AppState) {
+    loop {
+        let cfg = load_settings(&st.db).await;
+        let interval = cfg.ping_interval.max(5);
+        match sqlx::query_as::<_, (i32, String)>("SELECT id, ip FROM devices WHERE ping").fetch_all(&st.db).await {
+            Ok(devs) => {
+                let sem = Arc::new(tokio::sync::Semaphore::new(PING_CONCURRENCY));
+                let mut set = tokio::task::JoinSet::new();
+                for (id, ip) in devs {
+                    let sem = sem.clone();
+                    set.spawn(async move {
+                        let _permit = sem.acquire_owned().await;
+                        (id, ping_once(&ip).await)
+                    });
+                }
+                let now = Utc::now();
+                let threshold = cfg.ping_fail_threshold;
+                while let Some(Ok((id, rtt))) = set.join_next().await {
+                    if let Err(e) = record_ping(&st.db, &st.log, id, rtt, now, threshold).await {
+                        tracing::error!("record ping: {e}");
+                    }
+                }
+            }
+            Err(e) => tracing::error!("pinger: {e}"),
+        }
+        tokio::time::sleep(Duration::from_secs(interval as u64)).await;
+    }
+}
+
+async fn device_ping(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
+    // 24h series in 10-minute buckets
+    let pts = sqlx::query(
+        "SELECT to_timestamp(floor(EXTRACT(EPOCH FROM ts) / 600) * 600) AS b,
+                AVG(rtt_ms)::float8, (100.0 * COUNT(rtt_ms) / COUNT(*))::float8
+         FROM ping_results WHERE device_id=$1 AND ts > now() - interval '24 hours'
+         GROUP BY b ORDER BY b",
+    )
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?;
+    let points: Vec<Value> = pts
+        .iter()
+        .map(|r| json!({"t": r.get::<DateTime<Utc>,_>(0), "rtt": r.get::<Option<f64>,_>(1), "avail": r.get::<f64,_>(2)}))
+        .collect();
+    let s = sqlx::query(
+        "SELECT
+           (100.0 * COUNT(rtt_ms) FILTER (WHERE ts > now() - interval '24 hours') / NULLIF(COUNT(*) FILTER (WHERE ts > now() - interval '24 hours'), 0))::float8,
+           (100.0 * COUNT(rtt_ms) FILTER (WHERE ts > now() - interval '7 days') / NULLIF(COUNT(*) FILTER (WHERE ts > now() - interval '7 days'), 0))::float8,
+           (100.0 * COUNT(rtt_ms) / NULLIF(COUNT(*), 0))::float8,
+           (AVG(rtt_ms) FILTER (WHERE ts > now() - interval '24 hours'))::float8,
+           (MIN(rtt_ms) FILTER (WHERE ts > now() - interval '24 hours'))::float8,
+           (MAX(rtt_ms) FILTER (WHERE ts > now() - interval '24 hours'))::float8,
+           COUNT(*)
+         FROM ping_results WHERE device_id=$1 AND ts > now() - interval '30 days'",
+    )
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
+    let last = sqlx::query("SELECT ts, rtt_ms FROM ping_results WHERE device_id=$1 ORDER BY ts DESC LIMIT 1")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?;
+    Ok(Json(json!({
+        "points": points,
+        "avail_24h": s.get::<Option<f64>,_>(0), "avail_7d": s.get::<Option<f64>,_>(1), "avail_30d": s.get::<Option<f64>,_>(2),
+        "avg_24h": s.get::<Option<f64>,_>(3), "min_24h": s.get::<Option<f64>,_>(4), "max_24h": s.get::<Option<f64>,_>(5),
+        "samples_30d": s.get::<i64,_>(6),
+        "last_ts": last.as_ref().map(|r| r.get::<DateTime<Utc>,_>(0)),
+        "last_rtt": last.as_ref().and_then(|r| r.get::<Option<f64>,_>(1)),
+    }))
+    .into_response())
+}
+
+// ---------------- day timeline ----------------
+
+#[derive(Deserialize)]
+struct TimelineQuery {
+    date: Option<String>,
+}
+
+async fn device_timeline(State(st): State<AppState>, Path(id): Path<i32>, Query(q): Query<TimelineQuery>) -> ApiResult {
+    let date = match q.date.as_deref().filter(|d| !d.is_empty()) {
+        Some(d) => Some(chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| bad("Invalid date (expected YYYY-MM-DD)"))?),
+        None => None,
+    };
+    let day = sqlx::query("SELECT COALESCE($1::date, current_date)::timestamptz, (COALESCE($1::date, current_date) + 1)::timestamptz")
+        .bind(date)
+        .fetch_one(&st.db)
+        .await?;
+    let (s, e): (DateTime<Utc>, DateTime<Utc>) = (day.get(0), day.get(1));
+    let rows = sqlx::query(
+        "SELECT GREATEST(start_ts, $2), LEAST(end_ts, $3, now()) FROM presence
+         WHERE device_id=$1 AND start_ts < $3 AND end_ts >= $2 ORDER BY start_ts",
+    )
+    .bind(id)
+    .bind(s)
+    .bind(e)
+    .fetch_all(&st.db)
+    .await?;
+    let mut total = 0f64;
+    let segs: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let (a, b): (DateTime<Utc>, DateTime<Utc>) = (r.get(0), r.get(1));
+            total += (b - a).num_milliseconds().max(0) as f64 / 1000.0;
+            json!({"start": a, "end": b})
+        })
+        .collect();
+    Ok(Json(json!({"day_start": s, "day_end": e, "segments": segs, "total_secs": total})).into_response())
+}
+
+// ---------------- CSV export ----------------
+
+fn csv_field(s: &str) -> String {
+    // hostnames come from DNS (attacker-controllable): neutralise spreadsheet formulas (CSV injection)
+    let guard = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { "'" } else { "" };
+    format!("\"{guard}{}\"", s.replace('"', "\"\""))
+}
+
+fn fmt_local(v: &Value) -> String {
+    v.as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Local).format("%d-%m-%Y %H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
+fn fmt_hms(secs: f64) -> String {
+    let s = secs.max(0.0).round() as i64;
+    format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+}
+
+fn devices_csv(devs: &[Value]) -> String {
+    let mut out = String::from("\u{feff}"); // BOM so Excel detects UTF-8
+    out.push_str("name,alias,hostname,ip,mac,vendor,network,note,online,first_seen,last_seen,connected_seconds,connected_hms\n");
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    for d in devs {
+        let name = [&d["alias"], &d["hostname"], &d["ip"]].iter().find_map(|v| v.as_str()).unwrap_or("").to_string();
+        let secs = d["connected_secs"].as_f64().unwrap_or(0.0);
+        let row = [
+            name,
+            s(&d["alias"]),
+            s(&d["hostname"]),
+            s(&d["ip"]),
+            s(&d["mac"]),
+            s(&d["vendor"]),
+            s(&d["network"]),
+            s(&d["note"]),
+            if d["online"].as_bool().unwrap_or(false) { "yes".into() } else { "no".into() },
+            fmt_local(&d["first_seen"]),
+            fmt_local(&d["last_seen"]),
+            format!("{}", secs.round() as i64),
+            fmt_hms(secs),
+        ];
+        out.push_str(&row.iter().map(|f| csv_field(f)).collect::<Vec<_>>().join(","));
+        out.push('\n');
+    }
+    out
+}
+
+async fn export_csv(State(st): State<AppState>, Query(q): Query<DevQuery>) -> ApiResult {
+    let period = norm_period(q.period);
+    let devs = fetch_devices(&st.db, &period, q.network).await?;
+    let fname = format!("devices-{}-{}.csv", period, chrono::Local::now().format("%d-%m-%Y"));
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{fname}\"")),
+        ],
+        devices_csv(&devs),
+    )
+        .into_response())
+}
+
+// ---------------- event log ----------------
+
+#[derive(Deserialize)]
+struct LogQuery {
+    kind: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn read_log(State(st): State<AppState>, Query(q): Query<LogQuery>) -> ApiResult {
+    let limit = q.limit.unwrap_or(500).clamp(1, 5000);
+    let entries = st.log.read(limit, q.kind.as_deref(), q.q.as_deref());
+    Ok(Json(json!({"entries": entries, "file": st.log.path().display().to_string()})).into_response())
+}
+
+async fn download_log(State(st): State<AppState>) -> ApiResult {
+    let text = std::fs::read_to_string(st.log.path()).unwrap_or_default();
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"events.log\""),
+        ],
+        text,
+    )
+        .into_response())
+}
+
+/// Store a ping result and log PING_DOWN after `threshold` consecutive failures / PING_UP on recovery.
+async fn record_ping(db: &PgPool, log: &EventLog, id: i32, rtt: Option<f64>, now: DateTime<Utc>, threshold: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO ping_results(device_id, ts, rtt_ms) VALUES($1,$2,$3)")
+        .bind(id)
+        .bind(now)
+        .bind(rtt)
+        .execute(db)
+        .await?;
+    let row = sqlx::query(
+        "UPDATE devices d SET
+            ping_fail = CASE WHEN $2 THEN 0 ELSE d.ping_fail + 1 END,
+            ping_down = CASE WHEN $2 THEN FALSE WHEN d.ping_fail + 1 >= $3 THEN TRUE ELSE d.ping_down END
+         FROM devices old WHERE d.id=$1 AND old.id=d.id
+         RETURNING old.ping_down, d.ping_down, d.ping_fail, COALESCE(d.alias, d.hostname, d.ip), d.ip",
+    )
+    .bind(id)
+    .bind(rtt.is_some())
+    .bind(threshold as i32)
+    .fetch_optional(db)
+    .await?;
+    if let Some(r) = row {
+        let (was, is): (bool, bool) = (r.get(0), r.get(1));
+        let (name, ip): (String, String) = (r.get(3), r.get(4));
+        if !was && is {
+            log.write("PING_DOWN", &format!("{name} ({ip}) stopped responding to ping ({} failed attempts)", r.get::<i32, _>(2)));
+        } else if was && !is {
+            log.write("PING_UP", &format!("{name} ({ip}) responds to ping again ({:.2} ms)", rtt.unwrap_or(0.0)));
+        }
+    }
+    Ok(())
+}
+
+// ---------------- known / unknown, random MAC, merge ----------------
+
+/// Locally administered ("random"/private) MAC: bit 1 of the first octet is set -> 2nd hex digit is 2, 6, A or E.
+fn is_random_mac(mac: &str) -> bool {
+    matches!(mac.chars().nth(1).map(|c| c.to_ascii_uppercase()), Some('2' | '6' | 'A' | 'E'))
+}
+
+#[derive(Deserialize)]
+struct ApproveReq {
+    ids: Vec<i32>,
+    approved: Option<bool>,
+}
+
+async fn approve_devices(State(st): State<AppState>, Json(r): Json<ApproveReq>) -> ApiResult {
+    let res = sqlx::query("UPDATE devices SET approved=$1 WHERE id = ANY($2)")
+        .bind(r.approved.unwrap_or(true))
+        .bind(&r.ids)
+        .execute(&st.db)
+        .await?;
+    Ok(Json(json!({"ok": true, "updated": res.rows_affected()})).into_response())
+}
+
+#[derive(Deserialize)]
+struct MergeReq {
+    into: i32,
+}
+
+/// Merge device `id` into device `into`: history, ping data and the MAC move over;
+/// future sightings of the merged MAC are counted for the target device.
+async fn merge_device(State(st): State<AppState>, Path(id): Path<i32>, Json(r): Json<MergeReq>) -> ApiResult {
+    if id == r.into {
+        return Err(bad("Cannot merge a device into itself"));
+    }
+    let mut tx = st.db.begin().await?;
+    let src = sqlx::query("SELECT device_key, COALESCE(alias, hostname, ip), alias, note, approved, watch, ping, first_seen, last_seen, ip, mac FROM devices WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "Device not found".into()))?;
+    let dst_name: String = sqlx::query_scalar("SELECT COALESCE(alias, hostname, ip) FROM devices WHERE id=$1 FOR UPDATE")
+        .bind(r.into)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "Target device not found".into()))?;
+    let src_key: String = src.get(0);
+    let src_last: DateTime<Utc> = src.get(8);
+
+    sqlx::query("UPDATE presence SET device_id=$2 WHERE device_id=$1").bind(id).bind(r.into).execute(&mut *tx).await?;
+    sqlx::query("UPDATE ping_results SET device_id=$2 WHERE device_id=$1").bind(id).bind(r.into).execute(&mut *tx).await?;
+    sqlx::query("UPDATE device_aliases SET device_id=$2 WHERE device_id=$1").bind(id).bind(r.into).execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE devices SET
+            alias = COALESCE(alias, $2), note = COALESCE(note, $3),
+            approved = approved OR $4, watch = watch OR $5, ping = ping OR $6,
+            first_seen = LEAST(first_seen, $7),
+            ip = CASE WHEN $8 > last_seen THEN $9 ELSE ip END,
+            last_seen = GREATEST(last_seen, $8)
+         WHERE id=$1",
+    )
+    .bind(r.into)
+    .bind(src.get::<Option<String>, _>(2))
+    .bind(src.get::<Option<String>, _>(3))
+    .bind(src.get::<bool, _>(4))
+    .bind(src.get::<bool, _>(5))
+    .bind(src.get::<bool, _>(6))
+    .bind(src.get::<DateTime<Utc>, _>(7))
+    .bind(src_last)
+    .bind(src.get::<String, _>(9))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM devices WHERE id=$1").bind(id).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO device_aliases(device_key, device_id) VALUES($1,$2) ON CONFLICT (device_key) DO UPDATE SET device_id=EXCLUDED.device_id")
+        .bind(&src_key)
+        .bind(r.into)
+        .execute(&mut *tx)
+        .await?;
+
+    // coalesce overlapping sessions of the target so connected time is not counted twice
+    let merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        "WITH s AS (
+            SELECT start_ts, end_ts,
+                   MAX(end_ts) OVER (ORDER BY start_ts, end_ts ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_end
+            FROM presence WHERE device_id=$1),
+         g AS (SELECT *, SUM(CASE WHEN prev_end IS NULL OR start_ts > prev_end THEN 1 ELSE 0 END) OVER (ORDER BY start_ts, end_ts) AS grp FROM s)
+         SELECT MIN(start_ts), MAX(end_ts) FROM g GROUP BY grp ORDER BY 1",
+    )
+    .bind(r.into)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM presence WHERE device_id=$1").bind(r.into).execute(&mut *tx).await?;
+    for (a, b) in &merged {
+        sqlx::query("INSERT INTO presence(device_id, start_ts, end_ts) VALUES($1,$2,$3)")
+            .bind(r.into)
+            .bind(a)
+            .bind(b)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+
+    st.log.write(
+        "MERGE",
+        &format!(
+            "Device {} (MAC {}) merged into {}",
+            src.get::<String, _>(1),
+            src.get::<Option<String>, _>(10).unwrap_or_else(|| "unknown".into()),
+            dst_name
+        ),
+    );
+    Ok(Json(json!({"ok": true, "sessions": merged.len()})).into_response())
+}
+
+#[cfg(test)]
+mod tests;
