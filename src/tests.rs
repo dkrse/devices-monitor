@@ -1143,6 +1143,8 @@ async fn endpoints_stay_fast_with_a_year_of_history() {
         format!("/api/devices/{id}/history?group=month"),
         format!("/api/devices/{id}/ping"),
         format!("/api/devices/{id}/timeline"),
+        format!("/api/devices/{id}/stats"),
+        format!("/api/devices/{id}/export.csv"),
     ] {
         call(&app, "GET", &uri, Some(&c), None).await; // warm-up
         let t = std::time::Instant::now();
@@ -1152,4 +1154,485 @@ async fn endpoints_stay_fast_with_a_year_of_history() {
         assert!(el < Duration::from_millis(400), "{uri} took {el:?}");
         eprintln!("{uri}: {el:?}");
     }
+}
+
+#[tokio::test]
+async fn ui_prefs() {
+    setup!(_g, st);
+    let app = build_app(st);
+    // public read with defaults
+    let (s, j, _) = call(&app, "GET", "/api/ui", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(j, json!({"theme":"dark","devices_page_size":50,"log_page_size":100,"accent":"blue"}));
+    // write requires login
+    let good = json!({"theme":"light","devices_page_size":25,"log_page_size":200,"accent":"rose"});
+    let (s, _, _) = call(&app, "PUT", "/api/ui", None, Some(good.clone())).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    for bad in [
+        json!({"theme":"blue"}),
+        json!({"devices_page_size":4}),
+        json!({"devices_page_size":1001}),
+        json!({"log_page_size":0}),
+        json!({"log_page_size":5000}),
+        json!({"accent":"pink"}),
+        json!({"accent":"#ff0000"}),
+        json!({"devices_page_size":"ten"}),
+    ] {
+        let (s, _, _) = call(&app, "PUT", "/api/ui", Some(&c), Some(bad.clone())).await;
+        assert!(s.is_client_error(), "{bad} -> {s}");
+    }
+    let (_, j, _) = call(&app, "GET", "/api/ui", None, None).await;
+    assert_eq!(j["theme"], "dark", "rejected values are not stored");
+    let (s, j, _) = call(&app, "PUT", "/api/ui", Some(&c), Some(good.clone())).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(j, good, "PUT returns the stored value");
+    let (_, j, _) = call(&app, "GET", "/api/ui", None, None).await;
+    assert_eq!(j, good);
+    for a in ACCENTS {
+        let (s, _, _) = call(&app, "PUT", "/api/ui", Some(&c), Some(json!({"accent": a}))).await;
+        assert_eq!(s, StatusCode::OK, "{a}");
+    }
+}
+
+#[tokio::test]
+async fn ui_prefs_partial_update_keeps_other_values() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    call(&app, "PUT", "/api/ui", Some(&c), Some(json!({"theme":"light","devices_page_size":20,"log_page_size":300,"accent":"teal"}))).await;
+    // the UI saves one field at a time
+    let (_, j, _) = call(&app, "PUT", "/api/ui", Some(&c), Some(json!({"log_page_size":40}))).await;
+    assert_eq!(j, json!({"theme":"light","devices_page_size":20,"log_page_size":40,"accent":"teal"}));
+    let (_, j, _) = call(&app, "PUT", "/api/ui", Some(&c), Some(json!({"devices_page_size":75}))).await;
+    assert_eq!(j["devices_page_size"], 75);
+    assert_eq!(j["log_page_size"], 40, "devices and log page sizes are independent");
+    // a rejected field leaves everything unchanged
+    let (s, _, _) = call(&app, "PUT", "/api/ui", Some(&c), Some(json!({"theme":"dark","log_page_size":1}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, j, _) = call(&app, "GET", "/api/ui", None, None).await;
+    assert_eq!(j, json!({"theme":"light","devices_page_size":75,"log_page_size":40,"accent":"teal"}));
+}
+
+#[tokio::test]
+async fn ui_prefs_legacy_page_size() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    // old clients send one page_size for both lists
+    let (_, j, _) = call(&app, "PUT", "/api/ui", Some(&c), Some(json!({"page_size":30}))).await;
+    assert_eq!(j["devices_page_size"], 30);
+    assert_eq!(j["log_page_size"], 30);
+    // the new fields win over the legacy one
+    let (_, j, _) = call(&app, "PUT", "/api/ui", Some(&c), Some(json!({"page_size":30,"log_page_size":90}))).await;
+    assert_eq!(j["log_page_size"], 90);
+    let (s, _, _) = call(&app, "PUT", "/api/ui", Some(&c), Some(json!({"page_size":2}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn ui_prefs_old_format_is_upgraded() {
+    setup!(_g, st);
+    // value stored by 0.8.x (one page size, explicit button colours) -> unknown fields ignored
+    sqlx::query("INSERT INTO settings(key,value) VALUES('ui',$1)")
+        .bind(r##"{"theme":"light","page_size":20,"color_primary":"#112233","color_secondary":"#aabbcc","color_danger":"#ff0000"}"##)
+        .execute(&st.db).await.unwrap();
+    let app = build_app(st);
+    let (_, j, _) = call(&app, "GET", "/api/ui", None, None).await;
+    assert_eq!(j, json!({"theme":"light","devices_page_size":20,"log_page_size":20,"accent":"blue"}));
+}
+
+#[tokio::test]
+async fn ui_prefs_corrupt_value_falls_back() {
+    setup!(_g, st);
+    for bad in ["not json", r#"{"theme":"purple"}"#, r#"{"devices_page_size":-1}"#] {
+        sqlx::query("INSERT INTO settings(key,value) VALUES('ui',$1) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value").bind(bad).execute(&st.db).await.unwrap();
+        let (_, j, _) = call(&build_app(st.clone()), "GET", "/api/ui", None, None).await;
+        assert_eq!(j, json!({"theme":"dark","devices_page_size":50,"log_page_size":100,"accent":"blue"}), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn saving_settings_rescans_only_when_interval_changes() {
+    setup!(_g, st);
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let base = json!({"scan_interval": 60, "offline_after_misses": 3, "retention_days": 365, "ping_interval": 30, "ping_fail_threshold": 3});
+    let notified = || async { tokio::time::timeout(Duration::from_millis(150), st.scan_now.notified()).await.is_ok() };
+
+    // a field other than the interval (auto-save on every change) -> no extra scan
+    let mut b = base.clone();
+    b["retention_days"] = json!(90);
+    assert_eq!(call(&app, "PUT", "/api/settings", Some(&c), Some(b.clone())).await.0, StatusCode::OK);
+    assert!(!notified().await, "no scan when only retention changed");
+
+    b["scan_interval"] = json!(120);
+    call(&app, "PUT", "/api/settings", Some(&c), Some(b.clone())).await;
+    assert!(notified().await, "scan when the interval changed");
+}
+
+#[tokio::test]
+async fn by_hour_cache_kept_unless_grace_changes() {
+    setup!(_g, st);
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    st.by_hour_cache.lock().unwrap().insert(None, (std::time::Instant::now(), vec![1.0; 24]));
+    let mut b = json!({"scan_interval": 60, "offline_after_misses": 3, "retention_days": 100, "ping_interval": 45, "ping_fail_threshold": 3});
+    call(&app, "PUT", "/api/settings", Some(&c), Some(b.clone())).await;
+    assert!(!st.by_hour_cache.lock().unwrap().is_empty(), "retention / ping change keeps the cache");
+    b["offline_after_misses"] = json!(4);
+    call(&app, "PUT", "/api/settings", Some(&c), Some(b)).await;
+    assert!(st.by_hour_cache.lock().unwrap().is_empty(), "grace change clears the cache");
+}
+
+#[tokio::test]
+async fn password_change_signs_out_other_sessions() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let me = login(&app, "admin", "admin").await.unwrap();
+    let other = login(&app, "admin", "admin").await.unwrap();
+    let (s, _, _) = call(&app, "GET", "/api/me", Some(&other), None).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, _, _) = call(&app, "POST", "/api/password", Some(&me), Some(json!({"old_password": "admin", "new_password": "newpass"}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = call(&app, "GET", "/api/me", Some(&me), None).await;
+    assert_eq!(s, StatusCode::OK, "current session stays signed in");
+    let (s, _, _) = call(&app, "GET", "/api/me", Some(&other), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "other sessions are signed out");
+}
+
+#[tokio::test]
+async fn wrong_current_password_is_slowed_down() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let t = std::time::Instant::now();
+    let (s, _, _) = call(&app, "POST", "/api/password", Some(&c), Some(json!({"old_password": "nope", "new_password": "newpass"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(t.elapsed() >= Duration::from_millis(400));
+}
+
+#[tokio::test]
+async fn missing_device_and_network_return_404() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, _, _) = call(&app, "PUT", "/api/devices/999999", Some(&c), Some(json!({"alias": "x"}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&app, "DELETE", "/api/devices/999999", Some(&c), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&app, "PUT", "/api/networks/999999", Some(&c), Some(json!({"name": "x", "cidr": "10.9.0.0/24"}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&app, "DELETE", "/api/networks/999999", Some(&c), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&app, "POST", "/api/devices/999999/wake", Some(&c), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&app, "POST", "/api/devices/999999/merge", Some(&c), Some(json!({"into": 999998}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn network_update_with_empty_name_uses_cidr_and_triggers_scan() {
+    setup!(_g, st);
+    let nid = net_id(&st).await;
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, _, _) = call(&app, "PUT", &format!("/api/networks/{nid}"), Some(&c), Some(json!({"name": "  ", "cidr": "10.20.30.7/24"}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let name: String = sqlx::query_scalar("SELECT name FROM networks WHERE id=$1").bind(nid).fetch_one(&st.db).await.unwrap();
+    assert_eq!(name, "10.20.30.0/24");
+    // a scan was requested: the stored permit completes immediately
+    tokio::time::timeout(Duration::from_millis(200), st.scan_now.notified()).await.expect("scan requested");
+}
+
+#[tokio::test]
+async fn ping_skips_device_whose_ip_was_taken_by_another() {
+    setup!(_g, st);
+    let nid = net_id(&st).await;
+    let t0 = Utc::now() - ChDuration::hours(2);
+    record_scan(&st.db, &st.log, nid, &[host("192.168.1.60", Some("AA:BB:CC:00:00:60"))], 195, t0, 5).await.unwrap();
+    record_scan(&st.db, &st.log, nid, &[host("192.168.1.61", Some("AA:BB:CC:00:00:61"))], 195, t0, 5).await.unwrap();
+    let old = dev_id_by_mac(&st, "AA:BB:CC:00:00:60").await;
+    let keep = dev_id_by_mac(&st, "AA:BB:CC:00:00:61").await;
+    sqlx::query("UPDATE devices SET ping=TRUE").execute(&st.db).await.unwrap();
+    assert_eq!(ping_targets(&st.db).await.unwrap().len(), 2);
+
+    // another device now uses the old device's IP
+    record_scan(&st.db, &st.log, nid, &[host("192.168.1.60", Some("AA:BB:CC:00:00:62"))], 195, Utc::now(), 5).await.unwrap();
+    let t = ping_targets(&st.db).await.unwrap();
+    assert!(t.iter().all(|(id, _)| *id != old), "stale IP must not be pinged: {t:?}");
+    assert!(t.iter().any(|(id, _)| *id == keep));
+    // when the old device shows up again (new IP) it is pinged again
+    record_scan(&st.db, &st.log, nid, &[host("192.168.1.63", Some("AA:BB:CC:00:00:60"))], 195, Utc::now(), 5).await.unwrap();
+    assert!(ping_targets(&st.db).await.unwrap().iter().any(|(id, ip)| *id == old && ip == "192.168.1.63"));
+}
+
+#[test]
+fn event_log_rotates_and_view_includes_previous_file() {
+    let path = temp_log();
+    let log = EventLog::new(&path);
+    log.write("SYSTEM", "old event");
+    // inflate the file above the rotation limit
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let filler = "01-01-2026 00:00:00 [SYSTEM] filler\n".repeat(11 * 1024 * 1024 / 36 + 1);
+        std::io::Write::write_all(&mut f, filler.as_bytes()).unwrap();
+    }
+    log.write("NEW", "after rotation");
+    let mut old = path.clone().into_os_string();
+    old.push(".1");
+    assert!(std::path::Path::new(&old).exists(), "rotated file exists");
+    assert!(std::fs::metadata(&path).unwrap().len() < 1024, "new file is small");
+    let e = log.read(5, None, None);
+    assert_eq!(e[0]["msg"], "after rotation");
+    assert_eq!(e[1]["msg"], "filler", "end of the rotated file is still visible");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&old);
+}
+
+#[test]
+fn event_log_message_is_single_line() {
+    let path = temp_log();
+    let log = EventLog::new(&path);
+    log.write("NEW", "line1\nline2\r\n[FAKE] x");
+    let e = log.read(10, None, None);
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0]["kind"], "NEW");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn log_endpoint_limit_is_clamped() {
+    setup!(_g, st);
+    for i in 0..30 {
+        st.log.write("SYSTEM", &format!("e{i}"));
+    }
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (_, j, _) = call(&app, "GET", "/api/log?limit=10", Some(&c), None).await;
+    assert_eq!(j["entries"].as_array().unwrap().len(), 10);
+    assert_eq!(j["entries"][0]["msg"], "e29", "newest first");
+    let (_, j, _) = call(&app, "GET", "/api/log?limit=0", Some(&c), None).await;
+    assert_eq!(j["entries"].as_array().unwrap().len(), 1);
+    let (_, j, _) = call(&app, "GET", "/api/log?limit=999999", Some(&c), None).await;
+    assert_eq!(j["entries"].as_array().unwrap().len(), 30);
+}
+
+#[tokio::test]
+async fn devices_list_can_be_filtered_by_network() {
+    setup!(_g, st);
+    let a = net_id(&st).await;
+    let b: i32 = sqlx::query_scalar("INSERT INTO networks(name,cidr) VALUES('IoT','192.168.9.0/24') RETURNING id").fetch_one(&st.db).await.unwrap();
+    record_scan(&st.db, &st.log, a, &[host("192.168.1.70", Some("AA:BB:CC:00:00:70"))], 195, Utc::now(), 5).await.unwrap();
+    record_scan(&st.db, &st.log, b, &[host("192.168.9.71", Some("AA:BB:CC:00:00:71"))], 195, Utc::now(), 5).await.unwrap();
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (_, j, _) = call(&app, "GET", "/api/devices?period=all", Some(&c), None).await;
+    assert_eq!(j["devices"].as_array().unwrap().len(), 2);
+    let (_, j, _) = call(&app, "GET", &format!("/api/devices?period=all&network={b}"), Some(&c), None).await;
+    let d = j["devices"].as_array().unwrap();
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0]["ip"], "192.168.9.71");
+    assert_eq!(d[0]["network"], "IoT");
+    // unknown period falls back to "day"
+    let (_, j, _) = call(&app, "GET", "/api/devices?period=bogus", Some(&c), None).await;
+    assert_eq!(j["period"], "day");
+}
+
+#[tokio::test]
+async fn ui_prefs_are_used_by_index_page() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let req = HttpRequest::builder().uri("/").body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let html = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    for needle in ["id=\"devPager\"", "id=\"logPager\"", "id=\"uiForm\"", "data-theme=light", "id=\"mDateTxt\"", "fetch(\"/api/ui\")"] {
+        assert!(html.contains(needle), "index.html is missing {needle}");
+    }
+}
+
+/// device with hand-made sessions: 3 sessions in the last days, one ping series
+async fn device_with_history(st: &AppState) -> i32 {
+    let nid = net_id(st).await;
+    let now = Utc::now();
+    record_scan(&st.db, &st.log, nid, &[host("192.168.1.80", Some("AA:BB:CC:00:00:80"))], 195, now - ChDuration::days(10), 5).await.unwrap();
+    let id = dev_id_by_mac(st, "AA:BB:CC:00:00:80").await;
+    sqlx::query("DELETE FROM presence WHERE device_id=$1").bind(id).execute(&st.db).await.unwrap();
+    for (ago_h, len_min) in [(240i64, 60i64), (50, 30), (5, 120)] {
+        let a = now - ChDuration::hours(ago_h);
+        sqlx::query("INSERT INTO presence(device_id,start_ts,end_ts) VALUES($1,$2,$3)")
+            .bind(id).bind(a).bind(a + ChDuration::minutes(len_min)).execute(&st.db).await.unwrap();
+    }
+    sqlx::query("UPDATE devices SET last_seen=$2 WHERE id=$1").bind(id).bind(now - ChDuration::hours(3)).execute(&st.db).await.unwrap();
+    for (i, rtt) in [Some(1.0), Some(3.0), None, Some(2.0)].into_iter().enumerate() {
+        sqlx::query("INSERT INTO ping_results(device_id, ts, rtt_ms) VALUES($1,$2,$3)")
+            .bind(id).bind(now - ChDuration::minutes(i as i64)).bind(rtt).execute(&st.db).await.unwrap();
+    }
+    id
+}
+
+fn approx(v: &Value, want: f64) -> bool {
+    (v.as_f64().unwrap_or(f64::NAN) - want).abs() < 2.0
+}
+
+#[tokio::test]
+async fn device_stats_endpoint() {
+    setup!(_g, st);
+    let id = device_with_history(&st).await;
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, j, _) = call(&app, "GET", &format!("/api/devices/{id}/stats"), Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(j["device"]["mac"], "AA:BB:CC:00:00:80");
+
+    // connected time per period
+    for k in STAT_PERIODS {
+        assert!(j["periods"][k]["secs"].is_number(), "{k}");
+    }
+    assert!(approx(&j["periods"]["all"]["secs"], 210.0 * 60.0), "{}", j["periods"]["all"]);
+    assert!(approx(&j["periods"]["30d"]["secs"], 210.0 * 60.0));
+    assert!(approx(&j["periods"]["7d"]["secs"], 150.0 * 60.0));
+    assert!(approx(&j["periods"]["24h"]["secs"], 120.0 * 60.0));
+    // availability relative to the time since first seen, never above 100 %
+    let a24 = j["periods"]["24h"]["availability"].as_f64().unwrap();
+    assert!((a24 - 100.0 * 120.0 / (24.0 * 60.0)).abs() < 0.5, "{a24}");
+    for k in STAT_PERIODS {
+        if let Some(a) = j["periods"][k]["availability"].as_f64() {
+            assert!((0.0..=100.0).contains(&a), "{k}: {a}");
+        }
+    }
+
+    // sessions
+    let ss = &j["sessions"];
+    assert_eq!(ss["count"], 3);
+    assert_eq!(ss["count_30d"], 3);
+    assert!(approx(&ss["total_secs"], 210.0 * 60.0));
+    assert!(approx(&ss["avg_secs"], 70.0 * 60.0));
+    assert!(approx(&ss["shortest_secs"], 30.0 * 60.0));
+    assert!(approx(&ss["longest"]["secs"], 120.0 * 60.0));
+
+    // profiles
+    let dd = &j["days_30"];
+    assert_eq!(dd["daily"].as_array().unwrap().len(), 30);
+    let active = dd["active_days"].as_i64().unwrap();
+    assert!((3..=5).contains(&active), "sessions may cross midnight: {active}");
+    assert!(approx(&dd["best_day"]["secs"], 120.0 * 60.0) || dd["best_day"]["secs"].as_f64().unwrap() >= 60.0 * 60.0);
+    let by_hour = j["by_hour"].as_array().unwrap();
+    assert_eq!(by_hour.len(), 24);
+    // average over ~30 days per hour of day: sum = total / days
+    let sum: f64 = by_hour.iter().map(|v| v.as_f64().unwrap()).sum();
+    assert!((sum - 210.0 * 60.0 / 30.0).abs() < 60.0, "{sum}");
+    let by_dow = j["by_weekday"].as_array().unwrap();
+    assert_eq!(by_dow.len(), 7);
+    let dsum: f64 = by_dow.iter().map(|v| v.as_f64().unwrap()).sum();
+    assert!(dsum > 0.0);
+
+    // ping
+    let p = &j["ping_30d"];
+    assert_eq!(p["samples"], 4);
+    assert!(approx(&p["availability"], 75.0));
+    assert!(approx(&p["avg_ms"], 2.0));
+    assert_eq!(p["min_ms"], 1.0);
+    assert_eq!(p["max_ms"], 3.0);
+}
+
+#[tokio::test]
+async fn device_stats_for_new_device_and_errors() {
+    setup!(_g, st);
+    let nid = net_id(&st).await;
+    record_scan(&st.db, &st.log, nid, &[host("192.168.1.81", Some("AA:BB:CC:00:00:81"))], 195, Utc::now(), 5).await.unwrap();
+    let id = dev_id_by_mac(&st, "AA:BB:CC:00:00:81").await;
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, j, _) = call(&app, "GET", &format!("/api/devices/{id}/stats"), Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(j["sessions"]["count"], 1);
+    assert_eq!(j["ping_30d"]["samples"], 0);
+    assert!(j["ping_30d"]["availability"].is_null());
+    assert_eq!(j["days_30"]["active_days"], 0, "zero-length session");
+    assert!(j["days_30"]["best_day"].is_null());
+
+    let (s, _, _) = call(&app, "GET", "/api/devices/999999/stats", Some(&c), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&app, "GET", &format!("/api/devices/{id}/stats"), None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+async fn get_raw(app: &Router, uri: &str, cookie: Option<&str>) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut b = HttpRequest::builder().uri(uri);
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    let res = app.clone().oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+    let (st, h) = (res.status(), res.headers().clone());
+    (st, h, String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn device_csv_export_endpoint() {
+    setup!(_g, st);
+    let id = device_with_history(&st).await;
+    sqlx::query("UPDATE devices SET hostname='=HYPERLINK(\"x\")', note='desk, \"left\"' WHERE id=$1").bind(id).execute(&st.db).await.unwrap();
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, h, body) = get_raw(&app, &format!("/api/devices/{id}/export.csv"), Some(&c)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/csv"));
+    let cd = h[header::CONTENT_DISPOSITION].to_str().unwrap();
+    assert!(cd.contains("attachment") && cd.contains("device-aabbcc000080-"), "{cd}");
+    assert!(body.starts_with('\u{feff}'), "BOM for Excel");
+    let lines: Vec<&str> = body.trim_start_matches('\u{feff}').lines().collect();
+    assert_eq!(lines[0], r#""section","key","value","extra""#);
+    for sec in ["device", "connected", "sessions", "days_30", "ping_30d", "daily", "hour_of_day_avg", "weekday_avg", "session"] {
+        assert!(lines.iter().any(|l| l.starts_with(&format!("\"{sec}\","))), "missing section {sec}");
+    }
+    let count = |sec: &str| lines.iter().filter(|l| l.starts_with(&format!("\"{sec}\","))).count();
+    assert_eq!(count("session"), 3);
+    assert_eq!(count("connected"), 8);
+    assert_eq!(count("daily"), 30);
+    assert_eq!(count("hour_of_day_avg"), 24);
+    assert_eq!(count("weekday_avg"), 7);
+    assert!(body.contains(r#""device","mac","AA:BB:CC:00:00:80""#));
+    assert!(body.contains(r#""connected","all","3:30:00""#), "{body}");
+    assert!(body.contains(r#""sessions","longest","2:00:00""#));
+    assert!(body.contains(r#""'=HYPERLINK(""x"")""#), "formula neutralised, quotes escaped");
+    assert!(body.contains(r#""desk, ""left""""#));
+    // dates in dd-mm-yyyy
+    let daily = lines.iter().find(|l| l.starts_with("\"daily\",")).unwrap();
+    let date = daily.split(',').nth(1).unwrap().trim_matches('"');
+    assert!(chrono::NaiveDate::parse_from_str(date, "%d-%m-%Y").is_ok(), "{date}");
+
+    let (s, _, _) = get_raw(&app, "/api/devices/999999/export.csv", Some(&c)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = get_raw(&app, &format!("/api/devices/{id}/export.csv"), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn merged_device_stats_include_both_histories() {
+    setup!(_g, st);
+    let a = device_with_history(&st).await;
+    let nid = net_id(&st).await;
+    let t = Utc::now() - ChDuration::hours(30);
+    record_scan(&st.db, &st.log, nid, &[host("192.168.1.82", Some("AA:BB:CC:00:00:82"))], 195, t, 5).await.unwrap();
+    record_scan(&st.db, &st.log, nid, &[host("192.168.1.82", Some("AA:BB:CC:00:00:82"))], 195, t + ChDuration::minutes(2), 5).await.unwrap();
+    let b = dev_id_by_mac(&st, "AA:BB:CC:00:00:82").await;
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, _, _) = call(&app, "POST", &format!("/api/devices/{b}/merge"), Some(&c), Some(json!({"into": a}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, j, _) = call(&app, "GET", &format!("/api/devices/{a}/stats"), Some(&c), None).await;
+    assert_eq!(j["sessions"]["count"], 4);
+    assert!(approx(&j["periods"]["all"]["secs"], 212.0 * 60.0), "{}", j["periods"]["all"]);
+    assert_eq!(j["device"]["extra_macs"], json!(["AA:BB:CC:00:00:82"]));
+}
+
+#[test]
+fn device_csv_handles_missing_values() {
+    let st = json!({"device": {"ip": "10.0.0.1"}, "periods": {}, "sessions": {}, "days_30": {}, "by_hour": [], "by_weekday": [], "ping_30d": {}});
+    let csv = device_csv(&st, &[]);
+    assert!(csv.contains(r#""device","name","10.0.0.1""#));
+    assert!(csv.contains(r#""connected","day","0:00:00""#));
+    assert!(!csv.contains("null"));
 }

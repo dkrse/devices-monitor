@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Devices Monitor</title>
 <style>
-:root{--bg:#0f1419;--panel:#171e26;--panel2:#1f2833;--line:#2a3542;--text:#e3e8ee;--mut:#8b98a7;--acc:#3b9eff;--ok:#2fbf71;--off:#6b7785;--warn:#e5534b}
+:root{--bg:#0f1419;--panel:#171e26;--panel2:#1f2833;--line:#2a3542;--text:#e3e8ee;--mut:#8b98a7;--acc:#3b9eff;--ok:#2fbf71;--off:#6b7785;--warn:#e5534b;--acc2:#06b6d4;--on-acc:#fff;--danger:#ff5d7a;--errbg:#3a1c1c;--errfg:#ff9b94;--okbg:#173325;--okfg:#7ee2a8;color-scheme:dark}
+:root[data-theme=light]{--bg:#f3f5f8;--panel:#ffffff;--panel2:#e9edf2;--line:#d5dbe3;--text:#1c2430;--mut:#5d6b7c;--ok:#1f9d5a;--off:#9aa5b1;--warn:#d1382f;--errbg:#fde8e7;--errfg:#a1261f;--okbg:#e2f5ea;--okfg:#17693d;color-scheme:light}
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
 header{display:flex;align-items:center;gap:20px;padding:12px 20px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
@@ -34,27 +35,43 @@ td.num{text-align:right;font-variant-numeric:tabular-nums}
 .mut{color:var(--mut)}
 .small{font-size:12px}
 input,select{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px 10px;font:inherit}
-.b{display:inline-block;background:var(--acc);color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;font:inherit}
-.b.sec{background:var(--panel2);color:var(--text);border:1px solid var(--line)}
-.b.danger{background:transparent;color:var(--warn);border:1px solid var(--warn)}
+.b{display:inline-block;background:linear-gradient(135deg,var(--acc),var(--acc2));color:var(--on-acc);border:0;border-radius:8px;padding:7px 14px;cursor:pointer;font:inherit;font-weight:600;transition:.15s;box-shadow:0 6px 18px -8px color-mix(in srgb,var(--acc) 70%,transparent)}
+.b:hover{transform:translateY(-1px)}
+.b.sec{background:var(--panel2);color:var(--text);border:1px solid var(--line);box-shadow:none}.b.sec:hover{border-color:var(--mut)}
+.b.danger{background:transparent;color:var(--danger);border:1px solid color-mix(in srgb,var(--danger) 35%,transparent);box-shadow:none}.b.danger:hover{background:color-mix(in srgb,var(--danger) 10%,transparent)}
+.b:disabled{opacity:.45;cursor:default;transform:none}
+.pager{display:flex;gap:6px;align-items:center;justify-content:flex-end;flex-wrap:wrap;margin-top:10px}
+.pager .b{padding:4px 10px}
+
+.swatches{display:flex;flex-wrap:wrap;gap:10px}
+.swatch{width:38px;height:38px;border-radius:10px;border:2px solid transparent;cursor:pointer;background:linear-gradient(135deg,var(--c1),var(--c2));transition:.15s;position:relative;padding:0}
+.swatch:hover{transform:scale(1.08)}.swatch.on{border-color:var(--text);box-shadow:0 0 0 3px var(--panel) inset}
+.swatch.on::after{content:"✓";position:absolute;inset:0;display:grid;place-items:center;color:#fff;font-weight:800;text-shadow:0 1px 3px #0008}
+.themes{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.themes button{background:none;border:0;color:var(--mut);padding:7px 14px;cursor:pointer;font:inherit}
+.themes button.on{background:var(--panel2);color:var(--text);font-weight:600}
+#toast{position:fixed;right:20px;bottom:20px;z-index:20;padding:10px 16px;border-radius:8px;background:var(--panel);border:1px solid var(--line);box-shadow:0 10px 30px -10px #0008;transition:opacity .2s;opacity:0;pointer-events:none}
+#toast.show{opacity:1}#toast.err{color:var(--errfg);background:var(--errbg)}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 20%,transparent)}
+input[type=checkbox]{accent-color:var(--acc)}
 button.link{background:none;border:0;color:var(--acc);cursor:pointer;font:inherit;padding:0}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
 .form{display:grid;gap:10px;max-width:380px}
 .form label{display:grid;gap:4px;color:var(--mut);font-size:12px}
 .msg{padding:8px 12px;border-radius:6px;font-size:13px;display:none}
-.msg.err{display:block;background:#3a1c1c;color:#ff9b94}
-.msg.ok{display:block;background:#173325;color:#7ee2a8}
+.msg.err{display:block;background:var(--errbg);color:var(--errfg)}
+.msg.ok{display:block;background:var(--okbg);color:var(--okfg)}
 #login{display:flex;align-items:center;justify-content:center;min-height:100vh}
 #login .card{width:340px}
 .bar{height:8px;background:var(--panel2);border-radius:4px;overflow:hidden;min-width:80px}
 .bar>i{display:block;height:100%;background:var(--acc)}
 canvas{width:100%;height:220px;display:block}
-.modal{position:fixed;inset:0;background:#000a;display:flex;align-items:flex-start;justify-content:center;padding:40px 16px;overflow:auto;z-index:10}
+.modal{position:fixed;inset:0;background:#0009;display:flex;align-items:flex-start;justify-content:center;padding:40px 16px;overflow:auto;z-index:10}
 .modal .card{width:min(900px,100%)}
 .hidden{display:none!important}
 .seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
 .seg button{background:none;border:0;color:var(--mut);padding:6px 11px;cursor:pointer;font:inherit}
-.seg button.active{background:var(--acc);color:#fff}
+.seg button.active{background:linear-gradient(135deg,var(--acc),var(--acc2));color:var(--on-acc)}
 .tl{position:relative;height:28px;background:var(--panel2);border-radius:5px;overflow:hidden;margin-top:6px}
 .tl>i{position:absolute;top:0;bottom:0;background:var(--ok);min-width:2px}
 .tl-ax{position:relative;height:16px;font-size:11px;color:var(--mut)}
@@ -64,8 +81,8 @@ canvas{width:100%;height:220px;display:block}
 .tag.unk{color:#e3b341;border-color:#e3b341}.tag.down{color:var(--warn);border-color:var(--warn)}.tag.rnd{color:#a371f7;border-color:#a371f7}
 .tile.click{cursor:pointer}.tile.click:hover{border-color:var(--acc)}
 .chk{display:flex;gap:6px;align-items:center;color:var(--text)}
-.stats4{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin:8px 0}
-.stats4 div{background:var(--panel2);border-radius:6px;padding:8px 10px}.stats4 b{display:block;font-size:18px}
+.stats4{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin:8px 0}
+.stats4 div{background:var(--panel2);border-radius:6px;padding:8px 10px}.stats4 b{display:block;font-size:18px;white-space:nowrap}.stats4 b+span{display:block}
 </style>
 </head>
 <body>
@@ -84,7 +101,7 @@ canvas{width:100%;height:220px;display:block}
 
 <div id="app" class="hidden">
 <header>
-  <h1 style="display:flex;align-items:center;gap:8px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#3b9eff" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></svg>Devices Monitor</h1>
+  <h1 style="display:flex;align-items:center;gap:8px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" style="color:var(--acc)" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></svg>Devices Monitor</h1>
   <nav id="nav">
     <button data-tab="overview" class="active">Overview</button>
     <button data-tab="devices">Devices</button>
@@ -142,6 +159,7 @@ canvas{width:100%;height:220px;display:block}
       </tr></thead>
       <tbody id="devBody"></tbody>
     </table></div>
+    <div class="pager" id="devPager"></div>
   </div>
 </section>
 
@@ -174,14 +192,23 @@ canvas{width:100%;height:220px;display:block}
         <label>Keep history (days)<input name="retention_days" type="number" min="7" max="3650"></label>
         <label>Ping interval for monitored devices (seconds)<input name="ping_interval" type="number" min="5" max="3600"></label>
         <label>Log "ping down" after this many failed pings in a row<input name="ping_fail_threshold" type="number" min="1" max="100"></label>
-        <div id="setMsg" class="msg"></div>
-        <button class="b">Save</button>
+        <p class="mut small" style="margin:0">Changes are saved automatically.</p>
       </form>
     </div>
     <div class="card">
       <h2>Account</h2>
       <p class="mut">Signed in as <b id="setUser"></b></p>
       <button class="b" id="pwBtn" type="button">Change password</button>
+    </div>
+    <div class="card">
+      <h2>Appearance</h2>
+      <form class="form" id="uiForm" onsubmit="return false">
+        <label>Theme<span class="themes" id="themeSel"><button type="button" data-t="dark">Dark</button><button type="button" data-t="light">Light</button></span></label>
+        <label>Devices – rows per page<input name="devices_page_size" type="number" min="5" max="1000" step="1" required></label>
+        <label>Log – rows per page<input name="log_page_size" type="number" min="5" max="1000" step="1" required></label>
+        <label>Accent colour (buttons, tabs, charts)<span class="swatches" id="swatches"></span></label>
+        <div class="row" style="margin:0"><span class="b" style="cursor:default">Primary</span><span class="b sec" style="cursor:default">Secondary</span><span class="b danger" style="cursor:default">Danger</span></div>
+      </form>
     </div>
   </div>
 </section>
@@ -196,11 +223,13 @@ canvas{width:100%;height:220px;display:block}
     </div>
     <div class="mut small" id="logFile" style="margin-bottom:8px"></div>
     <div class="tw"><table><thead><tr><th>Time</th><th>Type</th><th>Message</th></tr></thead><tbody id="logBody"></tbody></table></div>
+    <div class="pager" id="logPager"></div>
   </div>
 </section>
 </main>
 </div>
 
+<div id="toast"></div>
 <div id="pwModal" class="modal hidden">
   <div class="card" style="width:min(420px,100%)">
     <div class="row" style="justify-content:space-between"><h2 style="margin:0">Change password</h2><button class="b sec" id="pwClose" type="button">Close</button></div>
@@ -218,7 +247,7 @@ canvas{width:100%;height:220px;display:block}
   <div class="card">
     <div class="row" style="justify-content:space-between">
       <h2 style="margin:0" id="mTitle"></h2>
-      <button class="b sec" id="mClose">Close</button>
+      <span class="row" style="margin:0"><a class="b sec" id="mCsv" href="#" style="text-decoration:none" download>Download CSV</a><button class="b sec" id="mClose">Close</button></span>
     </div>
     <div class="row">
       <input id="mAlias" placeholder="Custom device name" style="flex:1">
@@ -238,8 +267,14 @@ canvas{width:100%;height:220px;display:block}
       <select id="mMergeTo" style="flex:1;min-width:200px"></select>
       <button class="b sec" id="mMerge" type="button">Merge</button>
     </div>
-    <h2 style="margin-top:8px">Day timeline</h2>
-    <div class="row"><input type="date" id="mDate"><button class="b sec" id="mPrev" type="button">◀</button><button class="b sec" id="mNext" type="button">▶</button><span class="mut small" id="mTlSum"></span></div>
+    <h2 style="margin-top:8px">Statistics</h2>
+    <div id="mStats" class="mut small">Loading…</div>
+    <div class="grid2" style="margin-top:8px">
+      <div><div class="mut small">Average per hour of day (30 days)</div><canvas id="cDevHour" style="height:150px"></canvas></div>
+      <div><div class="mut small">Average per weekday (12 weeks)</div><canvas id="cDevDow" style="height:150px"></canvas></div>
+    </div>
+    <h2 style="margin-top:16px">Day timeline</h2>
+    <div class="row"><input id="mDateTxt" placeholder="dd-mm-yyyy" maxlength="10" style="width:120px"><button class="b sec" id="mCal" type="button" title="Pick a date" style="padding:7px 9px;line-height:0"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg></button><input type="date" id="mDate" tabindex="-1" style="position:absolute;opacity:0;pointer-events:none;width:1px;height:1px"><button class="b sec" id="mPrev" type="button">◀</button><button class="b sec" id="mNext" type="button">▶</button><span class="mut small" id="mTlSum"></span></div>
     <div class="tl" id="mTl"></div>
     <div class="tl-ax" id="mTlAx"></div>
     <div id="mPingBox" class="hidden">
@@ -258,7 +293,14 @@ canvas{width:100%;height:220px;display:block}
 <script>
 const $ = s => document.querySelector(s);
 const PERIODS = [["day","Today"],["week","This week"],["month","This month"],["year","This year"],["24h","24 h"],["7d","7 days"],["30d","30 days"],["all","All time"]];
-const state = { tab:"overview", devPeriod:"day", topPeriod:"day", sort:{k:"online",d:-1}, devices:[], devId:null, mGroup:"day" };
+const UI_DEFAULT = {theme:"dark", devices_page_size:50, log_page_size:100, accent:"blue"};
+const ACCENTS = {
+  violet:["#7c5cff","#c084fc","Violet"], blue:["#3b82f6","#06b6d4","Blue"], cyan:["#0891b2","#22d3ee","Cyan"],
+  teal:["#0d9488","#2dd4bf","Teal"], green:["#16a34a","#84cc16","Green"], amber:["#d97706","#facc15","Amber"],
+  orange:["#ea580c","#fb923c","Orange"], rose:["#e11d48","#ec4899","Rose"], red:["#dc2626","#f97316","Red"], slate:["#475569","#94a3b8","Slate"],
+};
+let ui = {...UI_DEFAULT};
+const state = { devPage:1, logPage:1, tab:"overview", devPeriod:"day", topPeriod:"day", sort:{k:"online",d:-1}, devices:[], devId:null, mGroup:"day" };
 
 async function api(path, opts={}) {
   const r = await fetch(path, { headers: {"Content-Type":"application/json"}, credentials:"same-origin", ...opts,
@@ -268,6 +310,33 @@ async function api(path, opts={}) {
   if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
   return j;
 }
+function applyUi(u) {
+  const a = ACCENTS[u.accent] || ACCENTS.blue, st = document.documentElement.style;
+  document.documentElement.dataset.theme = u.theme;
+  st.setProperty("--acc", a[0]); st.setProperty("--acc2", a[1]);
+}
+let toastT;
+function toast(text, err) { const t = $("#toast"); t.textContent = text; t.className = "show" + (err ? " err" : ""); clearTimeout(toastT); toastT = setTimeout(() => t.className = "", 2500); }
+const cssv = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+// pagination: returns the slice for the current page and renders the pager
+function paginate(list, page, el, onPage, size) {
+  size = Math.max(1, +size || 50); const pages = Math.max(1, Math.ceil(list.length / size));
+  page = Math.min(Math.max(1, page), pages);
+  const from = (page-1)*size, to = Math.min(list.length, from+size);
+  if (list.length <= size) { el.innerHTML = list.length ? `<span class="mut small">${list.length} row(s)</span>` : ""; }
+  else {
+    const nums = [...new Set([1, page-2, page-1, page, page+1, page+2, pages])].filter(n=>n>=1&&n<=pages).sort((a,b)=>a-b);
+    let html = `<span class="mut small">${from+1}–${to} of ${list.length}</span>
+      <button class="b sec" data-p="1" ${page===1?"disabled":""} title="First">«</button><button class="b sec" data-p="${page-1}" ${page===1?"disabled":""} title="Previous">‹</button>`;
+    nums.forEach((n,i) => { if (i && n-nums[i-1] > 1) html += `<span class="mut">…</span>`; html += `<button class="b ${n===page?"cur":"sec"}" data-p="${n}">${n}</button>`; });
+    html += `<button class="b sec" data-p="${page+1}" ${page===pages?"disabled":""} title="Next">›</button><button class="b sec" data-p="${pages}" ${page===pages?"disabled":""} title="Last">»</button>`;
+    el.innerHTML = html;
+    el.onclick = e => { const p = e.target.closest("button")?.dataset.p; if (p) onPage(+p); };
+  }
+  return {page, items: list.slice(from, to)};
+}
+
 function msg(el, text, ok) { el.textContent = text; el.className = "msg " + (ok ? "ok" : "err"); if (ok) setTimeout(()=>el.className="msg", 3000); }
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function dur(s) {
@@ -292,20 +361,21 @@ function seg(el, items, cur, onChange) {
 }
 
 // --- simple canvas bar chart ---
-function barChart(cv, labels, values, {color="#3b9eff", fmt=v=>v, labelEvery=1}={}) {
+function barChart(cv, labels, values, {color=cssv("--acc"), fmt=v=>v, labelEvery=1}={}) {
   const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
   cv.width = W*dpr; cv.height = H*dpr;
   const c = cv.getContext("2d"); c.scale(dpr,dpr); c.clearRect(0,0,W,H);
   const pl = 44, pb = 22, pt = 8, pr = 6, cw = W-pl-pr, ch = H-pb-pt;
   const max = Math.max(1e-9, ...values), nice = niceMax(max);
-  c.font = "11px system-ui"; c.fillStyle = "#8b98a7"; c.strokeStyle = "#2a3542"; c.textAlign = "right";
+  const mutC = cssv("--mut"), lineC = cssv("--line");
+  c.font = "11px system-ui"; c.fillStyle = mutC; c.strokeStyle = lineC; c.textAlign = "right";
   for (let i=0;i<=4;i++) { const y = pt + ch - ch*i/4; c.beginPath(); c.moveTo(pl,y); c.lineTo(W-pr,y); c.stroke(); c.fillText(fmt(nice*i/4), pl-6, y+4); }
   const bw = cw / values.length;
   c.textAlign = "center";
   values.forEach((v,i) => {
     const h = ch * v / nice;
     c.fillStyle = color; c.fillRect(pl + i*bw + bw*0.15, pt+ch-h, Math.max(1,bw*0.7), h);
-    if (i % labelEvery === 0) { c.fillStyle = "#8b98a7"; c.fillText(labels[i], pl + i*bw + bw/2, H-6); }
+    if (i % labelEvery === 0) { c.fillStyle = mutC; c.fillText(labels[i], pl + i*bw + bw/2, H-6); }
   });
   cv._data = {labels, values, pl, bw, fmt};
   cv.onmousemove = e => { const r = cv.getBoundingClientRect(), i = Math.floor((e.clientX - r.left - pl)/bw); cv.title = (i>=0 && i<values.length) ? `${labels[i]}: ${fmt(values[i])}` : ""; };
@@ -345,7 +415,9 @@ function renderDevices() {
   let list = state.devices.filter(x => (!only || x.online) && (!onlyUnk || !x.approved) && (!q || [dname(x), x.ip, x.mac, x.vendor, x.hostname, x.note].join(" ").toLowerCase().includes(q)));
   list.sort((a,b) => { const A=val(a), B=val(b); return (A>B?1:A<B?-1:0)*d; });
   state.shown = list;
-  $("#devBody").innerHTML = list.map(x => `<tr>
+  const pg = paginate(list, state.devPage, $("#devPager"), p => { state.devPage = p; renderDevices(); }, ui.devices_page_size);
+  state.devPage = pg.page;
+  $("#devBody").innerHTML = pg.items.map(x => `<tr>
     <td><span class="dot ${x.online?"on":""}"></span>${x.online?"online":"offline"}</td>
     <td><button class="link" onclick="openDevice(${x.id})">${esc(dname(x))}</button>${x.watch?'<span class="tag">watch</span>':""}${x.ping?'<span class="tag">ping</span>':""}${!x.approved?'<span class="tag unk">unknown</span>':""}${x.random_mac?'<span class="tag rnd" title="Locally administered (random/private) MAC address">random MAC</span>':""}${x.ping_down?'<span class="tag down">ping down</span>':""}${x.alias && x.hostname ? `<div class="mut small">${esc(x.hostname)}</div>`:""}${x.note ? `<div class="mut small" title="${esc(x.note)}">${esc([...x.note].length>10?[...x.note].slice(0,10).join("")+"...":x.note)}</div>`:""}</td>
     <td>${esc(x.ip)}</td><td class="mut">${esc(x.mac||"–")}</td><td class="mut">${esc(x.vendor||"–")}</td><td class="mut">${esc(x.network||"–")}</td>
@@ -378,15 +450,54 @@ async function delNet(id) {
 }
 
 async function loadSettings() {
+  // do not overwrite a field the user is editing (e.g. refresh when the browser tab gets focus)
+  if (document.activeElement && document.activeElement.closest("#setForm, #uiForm")) return;
   $("#setUser").textContent = $("#who").textContent;
   const s = await api("/api/settings");
+  state.settings = s;
   for (const k in s) { const i = $("#setForm").elements[k]; if (i) i.value = s[k]; }
+  fillUiForm(ui);
 }
+function fillUiForm(u) {
+  $("#uiForm").elements.devices_page_size.value = u.devices_page_size;
+  $("#uiForm").elements.log_page_size.value = u.log_page_size;
+  document.querySelectorAll("#themeSel button").forEach(b => b.classList.toggle("on", b.dataset.t === u.theme));
+  $("#swatches").innerHTML = Object.entries(ACCENTS).map(([k,[c1,c2,n]]) =>
+    `<button type="button" class="swatch ${k===u.accent?"on":""}" data-acc="${k}" title="${n}" style="--c1:${c1};--c2:${c2}"></button>`).join("");
+}
+// every change is saved at once; on error the stored value is put back
+// requests are queued so that quick successive changes cannot overwrite each other
+let uiQueue = Promise.resolve();
+function saveUi(patch, label, resetPage) {
+  applyUi({...ui, ...patch});
+  uiQueue = uiQueue.then(async () => {
+    try { ui = {...UI_DEFAULT, ...await api("/api/ui", {method:"PUT", body:patch})}; if (resetPage) state[resetPage] = 1; toast(label + " saved"); }
+    catch (e) { toast(e.message, true); }
+    applyUi(ui); fillUiForm(ui);
+  });
+  return uiQueue;
+}
+async function loadUi() { try { const r = await fetch("/api/ui"); if (r.ok) ui = {...UI_DEFAULT, ...await r.json()}; } catch {} applyUi(ui); }
 
 // ---- day timeline ----
 const isoDay = d => `${d.getFullYear()}-${p2(d.getMonth()+1)}-${p2(d.getDate())}`;
+const isoToDmy = s => s.split("-").reverse().join("-");
+function setDay(iso) { $("#mDate").value = iso; $("#mDateTxt").value = isoToDmy(iso); }
+// "dd-mm-yyyy" (also . or /) -> Date, or null when invalid (e.g. 31-02-2026)
+function parseDmy(txt) {
+  const m = String(txt).trim().match(/^(\d{1,2})[-.\/](\d{1,2})[-.\/](\d{4})$/);
+  const d = m && new Date(+m[3], +m[2]-1, +m[1]);
+  return d && d.getDate() === +m[1] && d.getMonth() === +m[2]-1 ? d : null;
+}
+function dmyInput() {
+  const d = parseDmy($("#mDateTxt").value);
+  if (!d) { $("#mDateTxt").style.borderColor = "var(--warn)"; return; }
+  $("#mDateTxt").style.borderColor = ""; setDay(isoDay(d)); loadTimeline();
+}
 async function loadTimeline() {
-  const t = await api(`/api/devices/${state.devId}/timeline?date=${$("#mDate").value}`);
+  const id = state.devId, day = $("#mDate").value;
+  const t = await api(`/api/devices/${id}/timeline?date=${day}`);
+  if (id !== state.devId || day !== $("#mDate").value) return;   // stale response
   const s0 = new Date(t.day_start).getTime(), span = new Date(t.day_end).getTime() - s0;
   $("#mTl").innerHTML = t.segments.map(g => {
     const a = new Date(g.start).getTime(), b = new Date(g.end).getTime();
@@ -395,14 +506,39 @@ async function loadTimeline() {
   $("#mTlAx").innerHTML = [0,3,6,9,12,15,18,21,24].map(h=>`<span style="left:${100*h/24}%">${p2(h)}:00</span>`).join("");
   $("#mTlSum").textContent = `${fdate(new Date(t.day_start))} · connected ${dur(t.total_secs)} · ${t.segments.length} session(s)`;
 }
-function shiftDay(n) { const d = new Date($("#mDate").value + "T12:00:00"); d.setDate(d.getDate()+n); $("#mDate").value = isoDay(d); loadTimeline(); }
+function shiftDay(n) { const d = new Date($("#mDate").value + "T12:00:00"); d.setDate(d.getDate()+n); setDay(isoDay(d)); loadTimeline(); }
+
+// ---- device statistics ----
+const PLABEL = Object.fromEntries(PERIODS);
+async function loadDevStats() {
+  const id = state.devId, t = await api(`/api/devices/${id}/stats`);
+  if (id !== state.devId) return;   // another device was opened meanwhile
+  const pct = v => v == null ? "–" : v.toFixed(v >= 99.95 ? 0 : 1) + " %";
+  const ss = t.sessions, dd = t.days_30, pg = t.ping_30d;
+  const box = (l, v, sub="") => `<div><span class="mut small">${l}</span><b>${v}</b>${sub?`<span class="mut small">${sub}</span>`:""}</div>`;
+  $("#mStats").innerHTML =
+    `<div class="stats4">${PERIODS.map(([k,l]) => box(l, dur(t.periods[k].secs), pct(t.periods[k].availability) + " of the time")).join("")}</div>
+     <div class="stats4">
+       ${box("Sessions", ss.count, ss.count_30d + " in last 30 days")}
+       ${box("Average session", dur(ss.avg_secs))}
+       ${box("Longest session", dur(ss.longest ? ss.longest.secs : 0), ss.longest ? fdt(ss.longest.start) : "")}
+       ${box("Shortest session", dur(ss.shortest_secs))}
+       ${box("Active days (30 d)", dd.active_days + " / 30")}
+       ${box("Avg per active day", dur(dd.avg_per_active_day_secs))}
+       ${box("Busiest day (30 d)", dd.best_day ? dur(dd.best_day.secs) : "–", dd.best_day ? fdate(new Date(dd.best_day.t)) : "")}
+       ${box("Ping (30 d)", pg.samples ? pct(pg.availability) : "–", pg.samples ? `avg ${pg.avg_ms == null ? "–" : pg.avg_ms.toFixed(1) + " ms"} · ${pg.samples} samples` : "not monitored")}
+     </div>`;
+  barChart($("#cDevHour"), t.by_hour.map((_,i)=>i+"h"), t.by_hour, {fmt:v=>Math.round(v/60)+"m", labelEvery:3});
+  barChart($("#cDevDow"), ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"], t.by_weekday, {fmt:hFmt});
+}
 
 // ---- ping ----
 async function loadPing() {
   const on = $("#mPing").checked;
   $("#mPingBox").classList.toggle("hidden", !on);
   if (!on) return;
-  const p = await api(`/api/devices/${state.devId}/ping`);
+  const id = state.devId, p = await api(`/api/devices/${id}/ping`);
+  if (id !== state.devId) return;
   const pct = v => v == null ? "–" : v.toFixed(v >= 99.95 ? 0 : 1) + " %";
   const ms = v => v == null ? "–" : v.toFixed(v < 10 ? 2 : 1) + " ms";
   $("#mPingStats").innerHTML = [
@@ -424,24 +560,31 @@ async function openDevice(id) {
   state.devId = id;
   let d = state.devices.find(x=>x.id===id);
   if (!d) { const r = await api(`/api/devices?period=${state.devPeriod}`); state.devices = r.devices; d = r.devices.find(x=>x.id===id); }
+  if (!d) { alert("This device no longer exists."); refresh(); return; }
   $("#mTitle").textContent = dname(d);
   $("#mAlias").value = d.alias || ""; $("#mNote").value = d.note || "";
   $("#mWatch").checked = !!d.watch; $("#mPing").checked = !!d.ping; $("#mApproved").checked = !!d.approved;
   const others = (state.devices.length ? state.devices : []).filter(x => x.id !== d.id).sort((a,b)=>dname(a).localeCompare(dname(b)));
   $("#mMergeTo").innerHTML = `<option value="">– select device –</option>` + others.map(x=>`<option value="${x.id}">${esc(dname(x))} (${esc(x.ip)}, ${esc(x.mac||"no MAC")})</option>`).join("");
-  $("#mDate").value = isoDay(new Date()); loadTimeline(); loadPing();
+  setDay(isoDay(new Date())); loadTimeline(); loadPing();
   $("#mInfo").innerHTML = `${d.online?'<span class="dot on"></span>online':'<span class="dot"></span>offline'} · IP ${esc(d.ip)} · MAC ${esc(d.mac||"–")} · ${esc(d.vendor||"")} ${d.hostname?"· "+esc(d.hostname):""}<br>
     First seen: ${fdt(d.first_seen)} · Last seen: ${fdt(d.last_seen)}
     ${d.random_mac ? `<br><span style="color:#a371f7">Random / private MAC address</span> – the device (usually a phone) may appear under a new MAC later; merge such duplicates into one device below.` : ""}
     ${d.extra_macs && d.extra_macs.length ? `<br>Merged MACs: ${d.extra_macs.map(esc).join(", ")}` : ""}`;
+  $("#mCsv").href = `/api/devices/${id}/export.csv`;
   $("#modal").classList.remove("hidden");
+  $("#mStats").textContent = "Loading…";
+  loadDevStats().catch(e => $("#mStats").textContent = e.message);
   seg($("#mGroup"), [["hour","hourly (24 h)"],["day","daily (30 days)"],["week","weekly (12 wk)"],["month","monthly (12 mo)"]], state.mGroup, v=>{state.mGroup=v; loadDevHist();});
   loadDevHist();
   const ss = await api(`/api/devices/${id}/sessions`);
+  if (id !== state.devId) return;
   $("#mSess").innerHTML = ss.map(s=>`<tr><td>${fdt(s.start)}</td><td>${fdt(s.end)}</td><td class="num">${dur((new Date(s.end)-new Date(s.start))/1000)}</td></tr>`).join("");
 }
 async function loadDevHist() {
-  const h = await api(`/api/devices/${state.devId}/history?group=${state.mGroup}`);
+  const id = state.devId, group = state.mGroup;
+  const h = await api(`/api/devices/${id}/history?group=${group}`);
+  if (id !== state.devId || group !== state.mGroup) return;
   const lab = t => { const d = new Date(t); return state.mGroup==="hour" ? d.getHours()+"h" : state.mGroup==="month" ? p2(d.getMonth()+1)+"-"+d.getFullYear() : fdm(d); };
   const vals = h.buckets.map(b=>b.secs);
   $("#mSum").textContent = "total: " + dur(vals.reduce((a,b)=>a+b,0));
@@ -451,9 +594,14 @@ async function loadDevHist() {
 const LOGKINDS = [["","All"],["NEW","New"],["ONLINE","Online"],["OFFLINE","Offline"],["PING_DOWN","Ping down"],["PING_UP","Ping up"],["MERGE","Merge"],["SYSTEM","System"]];
 state.logKind = "";
 async function loadLog() {
-  const r = await api(`/api/log?limit=1000&kind=${state.logKind}&q=${encodeURIComponent($("#logSearch").value)}`);
+  const r = await api(`/api/log?limit=5000&kind=${state.logKind}&q=${encodeURIComponent($("#logSearch").value)}`);
   $("#logFile").textContent = "File: " + r.file;
-  $("#logBody").innerHTML = r.entries.map(e=>`<tr><td class="mut">${esc(e.ts)}</td><td class="k-${esc(e.kind)}">${esc(e.kind)}</td><td style="white-space:normal">${esc(e.msg)}</td></tr>`).join("")
+  state.logEntries = r.entries; renderLog();
+}
+function renderLog() {
+  const pg = paginate(state.logEntries || [], state.logPage, $("#logPager"), p => { state.logPage = p; renderLog(); }, ui.log_page_size);
+  state.logPage = pg.page;
+  $("#logBody").innerHTML = pg.items.map(e=>`<tr><td class="mut">${esc(e.ts)}</td><td class="k-${esc(e.kind)}">${esc(e.kind)}</td><td style="white-space:normal">${esc(e.msg)}</td></tr>`).join("")
     || `<tr><td colspan="3" class="mut">No entries</td></tr>`;
 }
 
@@ -489,21 +637,25 @@ $("#logoutBtn").onclick = async () => { await api("/api/logout", {method:"POST"}
 $("#nav").onclick = e => e.target.dataset.tab && showTab(e.target.dataset.tab);
 $("#netFilter").onchange = refresh;
 $("#scanBtn").onclick = async () => { await api("/api/scan", {method:"POST"}); $("#lastScan").textContent = "scanning…"; setTimeout(refresh, 8000); };
-$("#devSearch").oninput = renderDevices; $("#onlyOnline").onchange = renderDevices;
+const devFilter = () => { state.devPage = 1; renderDevices(); };
+$("#devSearch").oninput = devFilter; $("#onlyOnline").onchange = devFilter;
 document.querySelectorAll("th[data-s]").forEach(th => th.onclick = () => {
   const k = th.dataset.s; state.sort = {k, d: state.sort.k===k ? -state.sort.d : (k==="name"||k==="ip"||k==="mac"||k==="vendor"||k==="network" ? 1 : -1)}; renderDevices();
 });
-seg($("#devPeriod"), PERIODS, state.devPeriod, v=>{state.devPeriod=v; loadDevices();});
+seg($("#devPeriod"), PERIODS, state.devPeriod, v=>{state.devPeriod=v; state.devPage=1; loadDevices();});
 seg($("#topPeriod"), PERIODS, state.topPeriod, v=>{state.topPeriod=v; loadOverview();});
 $("#netForm").onsubmit = async e => {
   e.preventDefault(); const f = e.target.elements;
   try { await api("/api/networks", {method:"POST", body:{name:f.name.value, cidr:f.cidr.value}}); e.target.reset(); msg($("#netMsg"), "Network added, scanning…", true); loadNetworks(); }
   catch(err) { msg($("#netMsg"), err.message); }
 };
-$("#setForm").onsubmit = async e => {
-  e.preventDefault(); const f = e.target.elements;
-  try { await api("/api/settings", {method:"PUT", body:{scan_interval:+f.scan_interval.value, offline_after_misses:+f.offline_after_misses.value, retention_days:+f.retention_days.value, ping_interval:+f.ping_interval.value, ping_fail_threshold:+f.ping_fail_threshold.value}}); msg($("#setMsg"), "Saved", true); }
-  catch(err) { msg($("#setMsg"), err.message); }
+$("#setForm").onsubmit = e => e.preventDefault();
+$("#setForm").onchange = async e => {
+  const f = $("#setForm").elements, el = e.target;
+  if (!el.checkValidity()) { toast(`${el.closest("label").firstChild.textContent.trim()}: allowed ${el.min}–${el.max}`, true); el.value = state.settings[el.name]; return; }
+  const body = {scan_interval:+f.scan_interval.value, offline_after_misses:+f.offline_after_misses.value, retention_days:+f.retention_days.value, ping_interval:+f.ping_interval.value, ping_fail_threshold:+f.ping_fail_threshold.value};
+  try { await api("/api/settings", {method:"PUT", body}); state.settings = {...state.settings, ...body}; toast("Saved"); }
+  catch (err) { toast(err.message, true); el.value = state.settings[el.name]; }
 };
 $("#pwForm").onsubmit = async e => {
   e.preventDefault(); const f = e.target.elements;
@@ -517,8 +669,8 @@ async function wake(id) {
 }
 $("#mWake").onclick = () => wake(state.devId);
 $("#mWatch").onchange = saveFlags; $("#mApproved").onchange = saveFlags;
-$("#onlyUnknown").onchange = renderDevices;
-$("#tUnknownTile").onclick = () => { $("#onlyUnknown").checked = true; showTab("devices"); };
+$("#onlyUnknown").onchange = devFilter;
+$("#tUnknownTile").onclick = () => { $("#onlyUnknown").checked = true; state.devPage = 1; showTab("devices"); };
 $("#approveShown").onclick = async () => {
   const ids = (state.shown || []).filter(x => !x.approved).map(x => x.id);
   if (!ids.length) return alert("No unknown devices in the current list.");
@@ -532,15 +684,23 @@ $("#mMerge").onclick = async () => {
   try { await api(`/api/devices/${state.devId}/merge`, {method:"POST", body:{into}}); $("#modal").classList.add("hidden"); await loadDevices(); openDevice(into); }
   catch(e) { alert("Merge failed: " + e.message); }
 }; $("#mPing").onchange = saveFlags;
-$("#mDate").onchange = loadTimeline; $("#mPrev").onclick = () => shiftDay(-1); $("#mNext").onclick = () => shiftDay(1);
-$("#pwBtn").onclick = () => { $("#pwForm").reset(); $("#pwMsg").className = "msg"; $("#pwModal").classList.remove("hidden"); $("#pwForm").elements.old_password.focus(); };
-$("#pwClose").onclick = () => $("#pwModal").classList.add("hidden");
-$("#pwModal").onclick = e => { if (e.target.id==="pwModal") $("#pwModal").classList.add("hidden"); };
+$("#mDate").onchange = () => { setDay($("#mDate").value); loadTimeline(); };
+$("#mDateTxt").onchange = dmyInput; $("#mDateTxt").onkeydown = e => { if (e.key==="Enter") dmyInput(); };
+$("#mCal").onclick = () => { try { $("#mDate").showPicker(); } catch { $("#mDate").focus(); } };
+$("#themeSel").onclick = e => { const t = e.target.dataset.t; if (t && t !== ui.theme) saveUi({theme:t}, "Theme"); };
+$("#swatches").onclick = e => { const a = e.target.dataset.acc; if (a && a !== ui.accent) saveUi({accent:a}, "Accent colour " + ACCENTS[a][2]); };
+for (const [name, label, pageKey] of [["devices_page_size","Devices rows per page","devPage"], ["log_page_size","Log rows per page","logPage"]]) {
+  $("#uiForm").elements[name].onchange = e => {
+    const n = +e.target.value;
+    if (!Number.isInteger(n) || n < 5 || n > 1000) { toast(label + " must be 5–1000", true); e.target.value = ui[name]; return; }
+    if (n !== ui[name]) saveUi({[name]: n}, label, pageKey);
+  };
+}
 document.addEventListener("keydown", e => { if (e.key==="Escape") { $("#pwModal").classList.add("hidden"); $("#modal").classList.add("hidden"); } });
 $("#csvBtn").onclick = () => { location.href = `/api/export.csv?period=${state.devPeriod}${netParam()}`; };
-seg($("#logKind"), LOGKINDS, "", v=>{state.logKind=v; loadLog();});
+seg($("#logKind"), LOGKINDS, "", v=>{state.logKind=v; state.logPage=1; loadLog();});
 $("#logRefresh").onclick = loadLog;
-let logT; $("#logSearch").oninput = () => { clearTimeout(logT); logT = setTimeout(loadLog, 300); };
+let logT; $("#logSearch").oninput = () => { clearTimeout(logT); logT = setTimeout(() => { state.logPage = 1; loadLog(); }, 300); };
 $("#mClose").onclick = () => $("#modal").classList.add("hidden");
 $("#modal").onclick = e => { if (e.target.id==="modal") $("#modal").classList.add("hidden"); };
 $("#mSave").onclick = async () => { await api(`/api/devices/${state.devId}`, {method:"PUT", body:{alias:$("#mAlias").value, note:$("#mNote").value}}); $("#modal").classList.add("hidden"); refresh(); };
@@ -548,7 +708,7 @@ $("#mDelete").onclick = async () => { if (!confirm("Delete this device including
 let resizeT; window.addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTimeout(() => state.tab==="overview" && loadOverview(), 300); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("#app").classList.contains("hidden")) refresh(); });
 setInterval(() => { if (!document.hidden && !$("#app").classList.contains("hidden") && state.tab!=="settings" && state.tab!=="networks" && $("#modal").classList.contains("hidden")) refresh(); }, 30000);
-start().then(() => { if ($("#app").classList.contains("hidden")) showLogin(); });
+loadUi().then(start).then(() => { if ($("#app").classList.contains("hidden")) showLogin(); });
 </script>
 </body>
 </html>

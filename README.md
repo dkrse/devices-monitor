@@ -13,7 +13,7 @@ Written in **Rust** (Axum + SQLx), stores data in **PostgreSQL**, runs in **Dock
 - **Continuous network scanning** with `nmap` ARP ping (default every 60 s, network `192.168.1.0/24`); any number of user-defined networks (CIDR).
 - **Devices identified by MAC address** – the IP may change, name, note and history stay with the device.
 - **Connected time** per device for today / this week / month / year / last 24 h / 7 d / 30 d / all time.
-- **Device detail**: custom name, note, hourly / daily / weekly / monthly history, **day timeline** (00–24 h), recent sessions.
+- **Device detail**: custom name, note, **complete statistics** (connected time & availability per period, sessions, active days, hour-of-day and weekday profiles, ping), hourly / daily / weekly / monthly history, **day timeline** (00–24 h), recent sessions and **per-device CSV download**.
 - **Statistics**: online now, known / new / unknown devices, online devices in the last 24 h, activity by hour of day, devices and connected hours per day, longest connected devices, vendors.
 - **Known / unknown devices** – new devices are flagged until you approve them.
 - **Random (private) MAC detection** and **merging** of duplicate devices (phones rotating their MAC).
@@ -21,16 +21,18 @@ Written in **Rust** (Axum + SQLx), stores data in **PostgreSQL**, runs in **Dock
 - **Ping monitoring** for selected devices: latency, availability for 24 h / 7 d / 30 d, down / up events.
 - **Wake-on-LAN**.
 - **CSV export** (opens correctly in Excel, formula-injection safe).
+- **Light / dark theme**, accent colour presets, pagination with separate rows per page for devices and log.
 - Login with password change, dates in `dd-mm-yyyy` format.
 
 ## Screenshots
 
 | | |
 |---|---|
-| ![Devices](docs/screenshots/03-devices.png) **Devices** – status, connected time, badges (watch, ping, unknown, random MAC, ping down) | ![Device detail](docs/screenshots/04-device-detail.png) **Device detail** – timeline, ping statistics, history |
-| ![Timeline](docs/screenshots/05-device-timeline.png) **Day timeline & sessions** | ![Log](docs/screenshots/07-log.png) **Event log** |
-| ![Networks](docs/screenshots/06-networks.png) **Networks** | ![Settings](docs/screenshots/08-settings.png) **Settings** |
-| ![Change password](docs/screenshots/09-change-password.png) **Change password** | ![Login](docs/screenshots/01-login.png) **Sign in** |
+| ![Devices](docs/screenshots/03-devices.png) **Devices** – status, connected time, badges (watch, ping, unknown, random MAC, ping down), pagination | ![Device detail](docs/screenshots/04-device-detail.png) **Device detail** – complete statistics, CSV download, timeline, ping, history |
+| ![Device statistics](docs/screenshots/05-device-statistics.png) **Statistics of a workday device** – hour-of-day / weekday profile, day timeline, sessions | ![Log](docs/screenshots/07-log.png) **Event log** with pagination |
+| ![Networks](docs/screenshots/06-networks.png) **Networks** | ![Settings](docs/screenshots/08-settings.png) **Settings** – saved automatically, theme, accent colour, rows per page |
+| ![Light theme](docs/screenshots/10-light-theme.png) **Light theme** (violet accent) | ![Change password](docs/screenshots/09-change-password.png) **Change password** |
+| ![Login](docs/screenshots/01-login.png) **Sign in** | |
 
 ## Quick start
 
@@ -54,7 +56,7 @@ Open **http://&lt;server&gt;:8011** and sign in with **`admin` / `admin`** – t
 | `LOG_FILE` | `/data/events.log` | event log file (mounted to `./data` by compose) |
 | `RUST_LOG` | `info` | log level |
 
-Everything else is configured in the web UI (*Settings*): scan interval, after how many missed scans a device is offline, history retention, ping interval and ping-failure threshold.
+Everything else is configured in the web UI (*Settings*): scan interval, after how many missed scans a device is offline, history retention, ping interval and ping-failure threshold, and appearance (theme, accent colour, rows per page for devices and for the log) – all saved automatically on change.
 
 ### Why `network_mode: host`
 
@@ -96,15 +98,17 @@ All endpoints (except `POST /api/login` and `/`) require the session cookie.
 | GET | `/api/devices/:id/history?group=hour\|day\|week\|month` | connected time buckets |
 | GET | `/api/devices/:id/timeline?date=YYYY-MM-DD` | sessions of one day |
 | GET | `/api/devices/:id/sessions`, `/api/devices/:id/ping` | sessions, ping statistics |
+| GET | `/api/devices/:id/stats`, `/api/devices/:id/export.csv` | complete device statistics (JSON / CSV) |
 | POST | `/api/devices/:id/wake`, `/api/devices/:id/merge` `{into}` | Wake-on-LAN, merge |
 | POST | `/api/devices/approve` `{ids, approved}` | bulk approve |
 | GET | `/api/stats`, `/api/export.csv`, `/api/log`, `/api/log/download` | statistics, CSV, log |
 | GET / POST / PUT / DELETE | `/api/networks[/:id]`, `/api/settings`, `/api/scan` | configuration |
+| GET (public) / PUT | `/api/ui` | theme, accent colour, rows per page |
 
 ## Development & tests
 
 ```bash
-./run-tests.sh            # unit + integration tests in a rust container
+./run-tests.sh            # frontend helper tests (node) + unit + integration tests (rust container)
 ./run-tests.sh merge      # filter by test name
 ```
 
@@ -115,7 +119,8 @@ Project layout:
 ```
 src/main.rs       API, scanner, pinger, statistics
 src/eventlog.rs   events.log writer / reader
-src/tests.rs      tests
+src/tests.rs      backend tests
+tests/ui.test.js  frontend helper tests
 static/index.html single-page UI (no build step, no external dependencies)
 ```
 

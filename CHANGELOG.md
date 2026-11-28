@@ -3,6 +3,74 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.10.1] – 2026-11-28 — Screenshots
+
+### Changed
+- New screenshots (demo data, MAC addresses and IP host parts masked): device detail with statistics, device statistics of a workday device, pagination, auto-saving settings with accent colours, light theme.
+- README screenshot gallery updated.
+
+### Fixed
+- Values in the device statistics boxes wrapped onto two lines (e.g. "23 h 59 / min").
+
+## [0.10.0] – 2026-11-28 — Device statistics & CSV
+
+### Added
+- **Complete statistics in the device detail**: connected time and availability for every period (today … all time), number of sessions (total / 30 days), average, longest and shortest session, active days and average per active day, busiest day, 30-day ping summary, average per hour of day (30 days) and per weekday (12 weeks) charts.
+- **Download CSV** in the device detail: device info, all of the statistics above, daily totals, hour-of-day and weekday profiles and every recorded session (`GET /api/devices/:id/export.csv`, statistics as JSON at `GET /api/devices/:id/stats`).
+- Tests for statistics (periods, availability, sessions, profiles, ping, merged devices, new device), the device CSV (sections, escaping, formula guard, `dd-mm-yyyy`), 404 / auth, performance with a year of history and the dialog.
+
+### Fixed
+- Opening another device while the previous one was still loading could show the previous device's timeline, history, ping or sessions.
+- Times in `events.log` and CSV files used the container's `TZ`, while statistics used `APP_TZ`; the app now uses `APP_TZ` for both (and compose passes it as `TZ`).
+
+## [0.9.1] – 2026-11-28 — Separate page sizes, fixes
+
+### Changed
+- **Rows per page are set separately for Devices (default 50) and Log (default 100).** `/api/ui` is `{theme, devices_page_size, log_page_size, accent}`; the old single `page_size` is still accepted and applied to both.
+- `PUT /api/ui` is a partial update (only the sent fields change) and returns the stored value.
+
+### Fixed
+- Auto-save started a full network scan on every changed settings field – now only when the scan interval changes; the hourly-activity cache is cleared only when the offline grace period changes.
+- Quick successive appearance changes (e.g. theme then accent) could overwrite each other – saves are queued and each sends only its own field.
+- Coming back to the browser tab refreshed Settings and overwrote a value being typed.
+- Changing one page size no longer resets the current page of the other list.
+
+### Added
+- Tests: independent / partial / legacy page sizes, invalid stored values, rescan only on interval change, cache invalidation, frontend page-size handling.
+
+## [0.9.0] – 2026-11-28 — Auto-saving settings, accent colours
+
+### Changed
+- **Settings save automatically** – no Save buttons; every change is stored at once (number fields on Enter / leaving the field), confirmed by a toast; an invalid value is reported and put back.
+- Button colours replaced by **accent colour presets** (violet, blue, cyan, teal, green, amber, orange, rose, red, slate) in the style of the photoalbum app: gradient primary buttons, neutral secondary buttons, soft danger buttons; the accent also colours tabs, inputs, checkboxes and charts.
+- Theme is chosen with a Dark / Light switch. `/api/ui` is now `{theme, page_size, accent}`; values stored by 0.8.x are upgraded automatically.
+
+## [0.8.1] – 2026-11-28 — Bug fixes
+
+### Fixed
+- Changing the password now signs out all other sessions of the user; password hashing / verification no longer blocks async workers and a wrong current password is delayed like a failed login.
+- Ping monitoring no longer pings a stale IP that has since been taken by another device (which caused wrong latency and false "ping up" events).
+- Log tab right after a log rotation showed (almost) nothing – it now also reads the end of `events.log.1`.
+- Saving a network with an empty name stored an empty name (now defaults to the CIDR, like when adding); changing a network triggers a scan.
+- `PUT` / `DELETE` of a non-existent device or network returned 200 – now 404.
+- Device detail crashed when the device had been deleted meanwhile.
+- Light theme: the secondary-button colour follows the theme when switching (instead of staying dark).
+- `run-tests.sh` contained the database password – it is now derived from `DATABASE_URL` in `.env`.
+
+### Added
+- 10 new backend tests (session sign-out, 404s, network rename / rescan, stale-IP ping, log rotation, single-line log messages, log limit, network filter, index page) and 17 frontend tests (`tests/ui.test.js`: pagination, `dd-mm-yyyy` parsing, contrast, durations), run by `./run-tests.sh`.
+
+## [0.8.0] – 2026-11-28 — Pagination & appearance
+
+### Added
+- **Pagination** for the Devices list and the Log (first / previous / page numbers / next / last).
+- **Settings → Appearance**: rows per page, **light / dark theme**, colours of the primary, secondary and danger buttons (live preview, reset to defaults). Stored server-side (`GET /api/ui` – public, also used by the sign-in page; `PUT /api/ui`).
+- Tests for UI preferences (validation, partial update, corrupt value fallback).
+
+### Changed
+- Day timeline date is entered and shown as `dd-mm-yyyy` (with a calendar button) instead of the browser's locale date input.
+- Charts take their axis colours from the active theme.
+
 ## [0.7.0] – 2026-11-28 — Performance & stability
 
 ### Changed

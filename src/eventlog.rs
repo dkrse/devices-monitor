@@ -73,7 +73,16 @@ impl EventLog {
     /// Only the last `TAIL_BYTES` of the file are read and no lock is held (the file is append-only),
     /// so reading never blocks the scanner from writing events.
     pub fn read(&self, limit: usize, kind: Option<&str>, q: Option<&str>) -> Vec<Value> {
-        let text = read_tail(&self.path, TAIL_BYTES);
+        let mut text = read_tail(&self.path, TAIL_BYTES);
+        if (text.len() as u64) < TAIL_BYTES {
+            // just after a rotation the current file is small: also show the end of the previous one
+            let mut old = self.path.clone().into_os_string();
+            old.push(".1");
+            let prev = read_tail(std::path::Path::new(&old), TAIL_BYTES - text.len() as u64);
+            if !prev.is_empty() {
+                text = prev + &text;
+            }
+        }
         let q = q.map(|s| s.to_lowercase()).filter(|s| !s.is_empty());
         text.lines()
             .rev()

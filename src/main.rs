@@ -13,7 +13,7 @@ use axum::{
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use chrono::{DateTime, Utc};
 use rand::{distributions::Alphanumeric, Rng};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{postgres::PgPoolOptions, Executor, PgPool, Row};
 use std::{sync::Arc, time::Duration};
@@ -54,9 +54,15 @@ impl IntoResponse for AppError {
 impl From<sqlx::Error> for AppError {
     fn from(e: sqlx::Error) -> Self {
         tracing::error!("db: {e}");
+        #[cfg(test)]
+        eprintln!("db error: {e}");
         AppError(StatusCode::INTERNAL_SERVER_ERROR, "Database error".into())
     }
 }
+fn not_found(msg: &str) -> AppError {
+    AppError(StatusCode::NOT_FOUND, msg.into())
+}
+
 fn bad(msg: &str) -> AppError {
     AppError(StatusCode::BAD_REQUEST, msg.into())
 }
@@ -196,6 +202,10 @@ async fn main() {
 
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let tz = std::env::var("APP_TZ").unwrap_or_else(|_| "Europe/Bratislava".into());
+    // log file / CSV times (chrono::Local) must use the same zone as the statistics in the DB
+    if std::env::var("TZ").ok().as_deref() != Some(tz.as_str()) {
+        std::env::set_var("TZ", &tz);
+    }
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8011".into());
 
     // the DB container may still be starting -> retry instead of crashing
@@ -297,17 +307,21 @@ fn build_app(state: AppState) -> Router {
         .route("/api/devices/:id/merge", post(merge_device))
         .route("/api/devices/approve", post(approve_devices))
         .route("/api/devices/:id/ping", get(device_ping))
+        .route("/api/devices/:id/stats", get(device_stats_api))
+        .route("/api/devices/:id/export.csv", get(device_export_csv))
         .route("/api/export.csv", get(export_csv))
         .route("/api/log", get(read_log))
         .route("/api/log/download", get(download_log))
         .route("/api/stats", get(stats))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/scan", post(trigger_scan))
+        .route("/api/ui", put(put_ui))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
         .route("/", get(|| async { Html(include_str!("../static/index.html")) }))
         .route("/api/login", post(login))
+        .route("/api/ui", get(get_ui))
         .merge(protected)
         .with_state(state)
 }
@@ -398,19 +412,22 @@ struct PwReq {
     new_password: String,
 }
 
-async fn change_password(State(st): State<AppState>, axum::Extension(u): axum::Extension<CurrentUser>, Json(r): Json<PwReq>) -> ApiResult {
+async fn change_password(State(st): State<AppState>, jar: CookieJar, axum::Extension(u): axum::Extension<CurrentUser>, Json(r): Json<PwReq>) -> ApiResult {
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id=$1").bind(u.id).fetch_one(&st.db).await?;
-    if !verify_password(&r.old_password, &hash) {
+    let old = r.old_password.clone();
+    if !tokio::task::spawn_blocking(move || verify_password(&old, &hash)).await.unwrap_or(false) {
+        tokio::time::sleep(Duration::from_millis(400)).await;
         return Err(bad("Current password is incorrect"));
     }
     if r.new_password.chars().count() < 4 {
         return Err(bad("New password must be at least 4 characters"));
     }
-    sqlx::query("UPDATE users SET password_hash=$1 WHERE id=$2")
-        .bind(hash_password(&r.new_password))
-        .bind(u.id)
-        .execute(&st.db)
-        .await?;
+    let pw = r.new_password.clone();
+    let new_hash = tokio::task::spawn_blocking(move || hash_password(&pw)).await.map_err(|e| bad(&e.to_string()))?;
+    sqlx::query("UPDATE users SET password_hash=$1 WHERE id=$2").bind(new_hash).bind(u.id).execute(&st.db).await?;
+    // sign out all other sessions of this user (e.g. a forgotten browser elsewhere)
+    let current = jar.get("sid").map(|c| c.value().to_string()).unwrap_or_default();
+    sqlx::query("DELETE FROM auth_sessions WHERE user_id=$1 AND token<>$2").bind(u.id).bind(current).execute(&st.db).await?;
     Ok(Json(json!({"ok": true})).into_response())
 }
 
@@ -472,19 +489,26 @@ async fn create_network(State(st): State<AppState>, Json(r): Json<NetReq>) -> Ap
 
 async fn update_network(State(st): State<AppState>, Path(id): Path<i32>, Json(r): Json<NetReq>) -> ApiResult {
     let cidr = validate_cidr(&r.cidr)?;
-    sqlx::query("UPDATE networks SET name=$1, cidr=$2, enabled=$3 WHERE id=$4")
-        .bind(r.name.trim())
+    let name = if r.name.trim().is_empty() { cidr.clone() } else { r.name.trim().to_string() };
+    let res = sqlx::query("UPDATE networks SET name=$1, cidr=$2, enabled=$3 WHERE id=$4")
+        .bind(name)
         .bind(cidr)
         .bind(r.enabled.unwrap_or(true))
         .bind(id)
         .execute(&st.db)
         .await
         .map_err(|_| bad("Could not save network (duplicate range?)"))?;
+    if res.rows_affected() == 0 {
+        return Err(not_found("Network not found"));
+    }
+    st.scan_now.notify_one();
     Ok(Json(json!({"ok": true})).into_response())
 }
 
 async fn delete_network(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
-    sqlx::query("DELETE FROM networks WHERE id=$1").bind(id).execute(&st.db).await?;
+    if sqlx::query("DELETE FROM networks WHERE id=$1").bind(id).execute(&st.db).await?.rows_affected() == 0 {
+        return Err(not_found("Network not found"));
+    }
     Ok(Json(json!({"ok": true})).into_response())
 }
 
@@ -520,6 +544,10 @@ async fn list_devices(State(st): State<AppState>, Query(q): Query<DevQuery>) -> 
 }
 
 async fn fetch_devices(db: &PgPool, period: &str, network: Option<i32>) -> Result<Vec<Value>, AppError> {
+    fetch_devices_where(db, period, network, None).await
+}
+
+async fn fetch_devices_where(db: &PgPool, period: &str, network: Option<i32>, only: Option<i32>) -> Result<Vec<Value>, AppError> {
     let g = grace_secs(db).await;
     let sql = format!(
         "WITH ps AS (SELECT {PERIOD_SQL} AS s)
@@ -532,10 +560,10 @@ async fn fetch_devices(db: &PgPool, period: &str, network: Option<i32>) -> Resul
                 d.note, d.watch, d.ping, d.approved, d.ping_down,
                 ARRAY(SELECT substr(a.device_key, 5) FROM device_aliases a WHERE a.device_id=d.id AND a.device_key LIKE 'mac:%' ORDER BY 1) AS extra_macs
          FROM devices d CROSS JOIN ps LEFT JOIN networks n ON n.id=d.network_id
-         WHERE ($3::int IS NULL OR d.network_id=$3)
+         WHERE ($3::int IS NULL OR d.network_id=$3) AND ($4::int IS NULL OR d.id=$4)
          ORDER BY online DESC, secs DESC, d.ip"
     );
-    let rows = sqlx::query(&sql).bind(g as f64).bind(period).bind(network).fetch_all(db).await?;
+    let rows = sqlx::query(&sql).bind(g as f64).bind(period).bind(network).bind(only).fetch_all(db).await?;
     let v: Vec<Value> = rows
         .iter()
         .map(|r| {
@@ -572,6 +600,9 @@ async fn update_device(State(st): State<AppState>, Path(id): Path<i32>, Json(r):
     // name + note live on the device row, which is keyed by MAC address -> they follow the device across IP changes.
     // Only fields present in the request are changed; an empty string clears alias/note.
     let clean = |v: String| Some(v.trim().to_string()).filter(|a| !a.is_empty());
+    if sqlx::query_scalar::<_, i32>("SELECT id FROM devices WHERE id=$1").bind(id).fetch_optional(&st.db).await?.is_none() {
+        return Err(not_found("Device not found"));
+    }
     if let Some(a) = r.alias {
         sqlx::query("UPDATE devices SET alias=$1 WHERE id=$2").bind(clean(a)).bind(id).execute(&st.db).await?;
     }
@@ -602,7 +633,9 @@ async fn update_device(State(st): State<AppState>, Path(id): Path<i32>, Json(r):
 }
 
 async fn delete_device(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
-    sqlx::query("DELETE FROM devices WHERE id=$1").bind(id).execute(&st.db).await?;
+    if sqlx::query("DELETE FROM devices WHERE id=$1").bind(id).execute(&st.db).await?.rows_affected() == 0 {
+        return Err(not_found("Device not found"));
+    }
     Ok(Json(json!({"ok": true})).into_response())
 }
 
@@ -618,21 +651,10 @@ async fn device_history(State(st): State<AppState>, Path(id): Path<i32>, Query(q
         Some("month") => ("month", "11 months"),
         _ => ("day", "29 days"),
     };
-    let rows = sqlx::query(
-        "WITH b AS (SELECT s, s + ('1 ' || $2)::interval AS e
-                    FROM generate_series(date_trunc($2, now() - $3::interval), date_trunc($2, now()), ('1 ' || $2)::interval) s)
-         SELECT b.s, COALESCE(SUM(CASE WHEN p.id IS NULL THEN 0 ELSE GREATEST(0, EXTRACT(EPOCH FROM (LEAST(p.end_ts, b.e, now()) - GREATEST(p.start_ts, b.s)))) END), 0)::float8
-         FROM b LEFT JOIN presence p ON p.device_id=$1 AND p.start_ts < b.e AND p.end_ts > b.s
-         GROUP BY b.s ORDER BY b.s",
-    )
-    .bind(id)
-    .bind(unit)
-    .bind(span)
-    .fetch_all(&st.db)
-    .await?;
-    let v: Vec<Value> = rows
+    let v: Vec<Value> = overlap_buckets(&st.db, id, unit, span)
+        .await?
         .iter()
-        .map(|r| json!({"t": r.get::<DateTime<Utc>,_>(0), "secs": r.get::<f64,_>(1).max(0.0)}))
+        .map(|(t, secs)| json!({"t": t, "secs": secs.max(0.0)}))
         .collect();
     Ok(Json(json!({"group": unit, "buckets": v})).into_response())
 }
@@ -859,6 +881,7 @@ struct SettingsReq {
 }
 
 async fn put_settings(State(st): State<AppState>, Json(r): Json<SettingsReq>) -> ApiResult {
+    let before = load_settings(&st.db).await;
     if !(15..=3600).contains(&r.scan_interval) {
         return Err(bad("Scan interval must be 15–3600 s"));
     }
@@ -889,9 +912,101 @@ async fn put_settings(State(st): State<AppState>, Json(r): Json<SettingsReq>) ->
             .execute(&st.db)
             .await?;
     }
-    st.by_hour_cache.lock().unwrap().clear();
-    st.scan_now.notify_one();
+    if before.grace() != (Settings { scan_interval: r.scan_interval, offline_after_misses: r.offline_after_misses, ..before }).grace() {
+        st.by_hour_cache.lock().unwrap().clear();
+    }
+    // settings are saved on every field change: start a new scan only when the interval changed
+    if before.scan_interval != r.scan_interval {
+        st.scan_now.notify_one();
+    }
     Ok(Json(json!({"ok": true})).into_response())
+}
+
+// ---------------- UI preferences (theme, colours, page size) ----------------
+
+/// Accent presets (gradient start / end), same set as the photoalbum app.
+pub const ACCENTS: &[&str] = &["violet", "blue", "cyan", "teal", "green", "amber", "orange", "rose", "red", "slate"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "UiPrefsIn")]
+pub struct UiPrefs {
+    pub theme: String,
+    pub devices_page_size: i64,
+    pub log_page_size: i64,
+    pub accent: String,
+}
+
+/// Input form: every field optional; `page_size` (≤ 0.9.0, one value for both lists) is still accepted.
+#[derive(Deserialize, Default)]
+struct UiPrefsIn {
+    theme: Option<String>,
+    page_size: Option<i64>,
+    devices_page_size: Option<i64>,
+    log_page_size: Option<i64>,
+    accent: Option<String>,
+}
+
+impl From<UiPrefsIn> for UiPrefs {
+    fn from(i: UiPrefsIn) -> Self {
+        let d = UiPrefs::default();
+        UiPrefs {
+            theme: i.theme.unwrap_or(d.theme),
+            devices_page_size: i.devices_page_size.or(i.page_size).unwrap_or(d.devices_page_size),
+            log_page_size: i.log_page_size.or(i.page_size).unwrap_or(d.log_page_size),
+            accent: i.accent.unwrap_or(d.accent),
+        }
+    }
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        UiPrefs { theme: "dark".into(), devices_page_size: 50, log_page_size: 100, accent: "blue".into() }
+    }
+}
+
+impl UiPrefs {
+    fn validate(&self) -> Result<(), &'static str> {
+        if !matches!(self.theme.as_str(), "dark" | "light") {
+            return Err("Theme must be dark or light");
+        }
+        if !(5..=1000).contains(&self.devices_page_size) {
+            return Err("Devices rows per page must be 5–1000");
+        }
+        if !(5..=1000).contains(&self.log_page_size) {
+            return Err("Log rows per page must be 5–1000");
+        }
+        if !ACCENTS.contains(&self.accent.as_str()) {
+            return Err("Invalid accent colour");
+        }
+        Ok(())
+    }
+}
+
+async fn load_ui(db: &PgPool) -> UiPrefs {
+    let v: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key='ui'").fetch_optional(db).await.ok().flatten();
+    v.and_then(|v| serde_json::from_str::<UiPrefs>(&v).ok()).filter(|u| u.validate().is_ok()).unwrap_or_default()
+}
+
+/// Public (also needed on the login page for the theme); contains no sensitive data.
+async fn get_ui(State(st): State<AppState>) -> ApiResult {
+    Ok(Json(load_ui(&st.db).await).into_response())
+}
+
+async fn put_ui(State(st): State<AppState>, Json(i): Json<UiPrefsIn>) -> ApiResult {
+    // only the fields sent are changed (the UI saves one setting at a time)
+    let cur = load_ui(&st.db).await;
+    let u = UiPrefs {
+        theme: i.theme.unwrap_or(cur.theme),
+        devices_page_size: i.devices_page_size.or(i.page_size).unwrap_or(cur.devices_page_size),
+        log_page_size: i.log_page_size.or(i.page_size).unwrap_or(cur.log_page_size),
+        accent: i.accent.unwrap_or(cur.accent),
+    };
+    u.validate().map_err(bad)?;
+    sqlx::query("INSERT INTO settings(key,value) VALUES('ui',$1) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value")
+        .bind(serde_json::to_string(&u).unwrap())
+        .execute(&st.db)
+        .await?;
+    Ok(Json(u).into_response())
 }
 
 async fn trigger_scan(State(st): State<AppState>) -> ApiResult {
@@ -1159,11 +1274,23 @@ async fn ping_once(ip: &str) -> Option<f64> {
     parse_ping_rtt(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Devices with ping monitoring enabled. A device whose IP has since been taken by a more recently
+/// seen device is skipped, so we never measure (and alert on) the wrong host.
+async fn ping_targets(db: &PgPool) -> Result<Vec<(i32, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id, d.ip FROM devices d WHERE d.ping
+           AND NOT EXISTS (SELECT 1 FROM devices o WHERE o.ip=d.ip AND o.id<>d.id AND o.last_seen > d.last_seen)
+         ORDER BY d.id",
+    )
+    .fetch_all(db)
+    .await
+}
+
 async fn pinger_loop(st: AppState) {
     loop {
         let cfg = load_settings(&st.db).await;
         let interval = cfg.ping_interval.max(5);
-        match sqlx::query_as::<_, (i32, String)>("SELECT id, ip FROM devices WHERE ping").fetch_all(&st.db).await {
+        match ping_targets(&st.db).await {
             Ok(devs) => {
                 let sem = Arc::new(tokio::sync::Semaphore::new(PING_CONCURRENCY));
                 let mut set = tokio::task::JoinSet::new();
@@ -1328,6 +1455,255 @@ async fn export_csv(State(st): State<AppState>, Query(q): Query<DevQuery>) -> Ap
             (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{fname}\"")),
         ],
         devices_csv(&devs),
+    )
+        .into_response())
+}
+
+// ---------------- per-device statistics & CSV ----------------
+
+/// Seconds connected per bucket, sessions clipped to the bucket (`unit` = hour/day/week/month).
+async fn overlap_buckets(db: &PgPool, id: i32, unit: &str, span: &str) -> Result<Vec<(DateTime<Utc>, f64)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH b AS (SELECT s, s + ('1 ' || $2)::interval AS e
+                    FROM generate_series(date_trunc($2, now() - $3::interval), date_trunc($2, now()), ('1 ' || $2)::interval) s)
+         SELECT b.s, COALESCE(SUM(CASE WHEN p.id IS NULL THEN 0 ELSE GREATEST(0, EXTRACT(EPOCH FROM (LEAST(p.end_ts, b.e, now()) - GREATEST(p.start_ts, b.s)))) END), 0)::float8
+         FROM b LEFT JOIN presence p ON p.device_id=$1 AND p.start_ts < b.e AND p.end_ts > b.s
+         GROUP BY b.s ORDER BY b.s",
+    )
+    .bind(id)
+    .bind(unit)
+    .bind(span)
+    .fetch_all(db)
+    .await
+}
+
+pub const STAT_PERIODS: [&str; 8] = ["day", "week", "month", "year", "24h", "7d", "30d", "all"];
+
+/// Everything we know about one device: connected time for every period, availability,
+/// session statistics, daily / hour-of-day / weekday profiles and ping summary.
+async fn device_stats(db: &PgPool, id: i32) -> Result<Value, AppError> {
+    let dev = fetch_devices_where(db, "all", None, Some(id))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| not_found("Device not found"))?;
+
+    // connected seconds and length of each period (for availability)
+    let rows = sqlx::query(
+        "WITH d AS (SELECT first_seen FROM devices WHERE id=$1),
+         per(k, s) AS (VALUES ('day', date_trunc('day', now())), ('week', date_trunc('week', now())),
+                              ('month', date_trunc('month', now())), ('year', date_trunc('year', now())),
+                              ('24h', now() - interval '24 hours'), ('7d', now() - interval '7 days'),
+                              ('30d', now() - interval '30 days'), ('all', (SELECT first_seen FROM d)))
+         SELECT per.k,
+                COALESCE(SUM(CASE WHEN p.id IS NULL THEN 0 ELSE GREATEST(0, EXTRACT(EPOCH FROM (LEAST(p.end_ts, now()) - GREATEST(p.start_ts, per.s)))) END), 0)::float8,
+                GREATEST(0, EXTRACT(EPOCH FROM (now() - GREATEST(per.s, (SELECT first_seen FROM d)))))::float8
+         FROM per LEFT JOIN presence p ON p.device_id=$1 AND p.end_ts > per.s
+         GROUP BY per.k, per.s",
+    )
+    .bind(id)
+    .fetch_all(db)
+    .await?;
+    let mut periods = serde_json::Map::new();
+    for k in STAT_PERIODS {
+        let r = rows.iter().find(|r| r.get::<String, _>(0) == k);
+        let (secs, elapsed) = r.map(|r| (r.get::<f64, _>(1), r.get::<f64, _>(2))).unwrap_or((0.0, 0.0));
+        let pct = if elapsed > 0.0 { Some((100.0 * secs / elapsed).min(100.0)) } else { None };
+        periods.insert(k.into(), json!({"secs": secs, "elapsed_secs": elapsed, "availability": pct}));
+    }
+
+    // sessions
+    let s = sqlx::query(
+        "SELECT count(*), COALESCE(SUM(EXTRACT(EPOCH FROM end_ts-start_ts)),0)::float8,
+                COALESCE(AVG(EXTRACT(EPOCH FROM end_ts-start_ts)),0)::float8,
+                COALESCE(MIN(EXTRACT(EPOCH FROM end_ts-start_ts)),0)::float8,
+                count(*) FILTER (WHERE start_ts > now() - interval '30 days')
+         FROM presence WHERE device_id=$1",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    let longest = sqlx::query("SELECT start_ts, end_ts FROM presence WHERE device_id=$1 ORDER BY end_ts-start_ts DESC, start_ts DESC LIMIT 1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .map(|r| {
+            let (a, b): (DateTime<Utc>, DateTime<Utc>) = (r.get(0), r.get(1));
+            json!({"start": a, "end": b, "secs": (b - a).num_milliseconds() as f64 / 1000.0})
+        });
+
+    // daily profile (30 days)
+    let daily = overlap_buckets(db, id, "day", "29 days").await?;
+    let active_days = daily.iter().filter(|(_, v)| *v > 0.0).count();
+    let daily_total: f64 = daily.iter().map(|(_, v)| v).sum();
+    let best_day = daily.iter().filter(|(_, v)| *v > 0.0).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(t, v)| json!({"t": t, "secs": v}));
+
+    // average seconds connected per hour of day, 30 days
+    let by_hour: Vec<f64> = {
+        let r: Vec<(i32, f64)> = sqlx::query_as(
+            "WITH b AS (SELECT s, s + interval '1 hour' AS e FROM generate_series(date_trunc('hour', now() - interval '30 days'), date_trunc('hour', now()), interval '1 hour') s),
+             x AS (SELECT b.s, COALESCE(SUM(CASE WHEN p.id IS NULL THEN 0 ELSE GREATEST(0, EXTRACT(EPOCH FROM (LEAST(p.end_ts, b.e, now()) - GREATEST(p.start_ts, b.s)))) END), 0) AS secs
+                   FROM b LEFT JOIN presence p ON p.device_id=$1 AND p.start_ts < b.e AND p.end_ts > b.s GROUP BY b.s)
+             SELECT EXTRACT(HOUR FROM s)::int, AVG(secs)::float8 FROM x GROUP BY 1 ORDER BY 1",
+        )
+        .bind(id)
+        .fetch_all(db)
+        .await?;
+        let mut v = vec![0.0; 24];
+        for (h, secs) in r {
+            v[h as usize] = secs;
+        }
+        v
+    };
+
+    // average seconds per weekday (Mon..Sun), 12 weeks
+    let by_weekday: Vec<f64> = {
+        let days = overlap_buckets(db, id, "day", "83 days").await?;
+        let mut sum = [0.0f64; 7];
+        let mut cnt = [0u32; 7];
+        let tz: Vec<(DateTime<Utc>, i32)> = sqlx::query_as("SELECT t, EXTRACT(ISODOW FROM t)::int FROM unnest($1::timestamptz[]) t")
+            .bind(days.iter().map(|d| d.0).collect::<Vec<_>>())
+            .fetch_all(db)
+            .await?;
+        for ((_, secs), (_, dow)) in days.iter().zip(tz.iter()) {
+            sum[(*dow - 1) as usize] += secs;
+            cnt[(*dow - 1) as usize] += 1;
+        }
+        (0..7).map(|i| if cnt[i] > 0 { sum[i] / cnt[i] as f64 } else { 0.0 }).collect()
+    };
+
+    let ping = sqlx::query(
+        "SELECT count(*), count(rtt_ms), AVG(rtt_ms)::float8, MIN(rtt_ms)::float8, MAX(rtt_ms)::float8
+         FROM ping_results WHERE device_id=$1 AND ts > now() - interval '30 days'",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    let (samples, ok): (i64, i64) = (ping.get(0), ping.get(1));
+
+    Ok(json!({
+        "device": dev,
+        "periods": periods,
+        "sessions": {
+            "count": s.get::<i64,_>(0), "total_secs": s.get::<f64,_>(1), "avg_secs": s.get::<f64,_>(2),
+            "shortest_secs": s.get::<f64,_>(3), "count_30d": s.get::<i64,_>(4), "longest": longest,
+        },
+        "days_30": {
+            "active_days": active_days,
+            "avg_per_active_day_secs": if active_days > 0 { daily_total / active_days as f64 } else { 0.0 },
+            "best_day": best_day,
+            "daily": daily.iter().map(|(t, v)| json!({"t": t, "secs": v})).collect::<Vec<_>>(),
+        },
+        "by_hour": by_hour,
+        "by_weekday": by_weekday,
+        "ping_30d": {
+            "samples": samples,
+            "availability": if samples > 0 { Some(100.0 * ok as f64 / samples as f64) } else { None },
+            "avg_ms": ping.get::<Option<f64>,_>(2), "min_ms": ping.get::<Option<f64>,_>(3), "max_ms": ping.get::<Option<f64>,_>(4),
+        },
+    }))
+}
+
+async fn device_stats_api(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
+    Ok(Json(device_stats(&st.db, id).await?).into_response())
+}
+
+fn csv_row(out: &mut String, fields: &[String]) {
+    out.push_str(&fields.iter().map(|f| csv_field(f)).collect::<Vec<_>>().join(","));
+    out.push('\n');
+}
+
+fn fmt_ts(t: &DateTime<Utc>) -> String {
+    t.with_timezone(&chrono::Local).format("%d-%m-%Y %H:%M:%S").to_string()
+}
+
+/// One CSV with several sections (summary, periods, daily, hour of day, weekday, sessions).
+fn device_csv(st: &Value, sessions: &[(DateTime<Utc>, DateTime<Utc>)]) -> String {
+    let d = &st["device"];
+    let s = |v: &Value| match v {
+        Value::String(x) => x.clone(),
+        Value::Null => String::new(),
+        x => x.to_string(),
+    };
+    let f1 = |v: &Value| v.as_f64().map(|x| format!("{x:.1}")).unwrap_or_default();
+    let name = [&d["alias"], &d["hostname"], &d["ip"]].iter().find_map(|v| v.as_str()).unwrap_or("").to_string();
+    let mut out = String::from("\u{feff}");
+    let row = |out: &mut String, f: &[&str]| csv_row(out, &f.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+    row(&mut out, &["section", "key", "value", "extra"]);
+    for (k, v) in [
+        ("name", name),
+        ("alias", s(&d["alias"])),
+        ("hostname", s(&d["hostname"])),
+        ("ip", s(&d["ip"])),
+        ("mac", s(&d["mac"])),
+        ("merged_macs", d["extra_macs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default()),
+        ("vendor", s(&d["vendor"])),
+        ("network", s(&d["network"])),
+        ("note", s(&d["note"])),
+        ("online", if d["online"].as_bool().unwrap_or(false) { "yes".into() } else { "no".into() }),
+        ("approved", if d["approved"].as_bool().unwrap_or(false) { "yes".into() } else { "no".into() }),
+        ("random_mac", if d["random_mac"].as_bool().unwrap_or(false) { "yes".into() } else { "no".into() }),
+        ("first_seen", fmt_local(&d["first_seen"])),
+        ("last_seen", fmt_local(&d["last_seen"])),
+    ] {
+        row(&mut out, &["device", k, &v, ""]);
+    }
+    for k in STAT_PERIODS {
+        let p = &st["periods"][k];
+        let secs = p["secs"].as_f64().unwrap_or(0.0);
+        let avail = p["availability"].as_f64().map(|a| format!("{a:.1} %")).unwrap_or_default();
+        row(&mut out, &["connected", k, &fmt_hms(secs), &avail]);
+    }
+    let ss = &st["sessions"];
+    for (k, v) in [
+        ("count", s(&ss["count"])),
+        ("count_30d", s(&ss["count_30d"])),
+        ("total", fmt_hms(ss["total_secs"].as_f64().unwrap_or(0.0))),
+        ("average", fmt_hms(ss["avg_secs"].as_f64().unwrap_or(0.0))),
+        ("shortest", fmt_hms(ss["shortest_secs"].as_f64().unwrap_or(0.0))),
+        ("longest", fmt_hms(ss["longest"]["secs"].as_f64().unwrap_or(0.0))),
+    ] {
+        row(&mut out, &["sessions", k, &v, ""]);
+    }
+    let dd = &st["days_30"];
+    row(&mut out, &["days_30", "active_days", &s(&dd["active_days"]), ""]);
+    row(&mut out, &["days_30", "avg_per_active_day", &fmt_hms(dd["avg_per_active_day_secs"].as_f64().unwrap_or(0.0)), ""]);
+    let p = &st["ping_30d"];
+    for (k, v) in [("samples", s(&p["samples"])), ("availability_pct", f1(&p["availability"])), ("avg_ms", f1(&p["avg_ms"])), ("min_ms", f1(&p["min_ms"])), ("max_ms", f1(&p["max_ms"]))] {
+        row(&mut out, &["ping_30d", k, &v, ""]);
+    }
+    for b in dd["daily"].as_array().into_iter().flatten() {
+        let t = fmt_local(&b["t"]);
+        row(&mut out, &["daily", t.get(..10).unwrap_or(""), &fmt_hms(b["secs"].as_f64().unwrap_or(0.0)), ""]);
+    }
+    for (h, v) in st["by_hour"].as_array().into_iter().flatten().enumerate() {
+        row(&mut out, &["hour_of_day_avg", &format!("{h:02}"), &fmt_hms(v.as_f64().unwrap_or(0.0)), ""]);
+    }
+    for (i, v) in st["by_weekday"].as_array().into_iter().flatten().enumerate() {
+        let day = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][i.min(6)];
+        row(&mut out, &["weekday_avg", day, &fmt_hms(v.as_f64().unwrap_or(0.0)), ""]);
+    }
+    for (a, b) in sessions {
+        row(&mut out, &["session", &fmt_ts(a), &fmt_ts(b), &fmt_hms((*b - *a).num_milliseconds() as f64 / 1000.0)]);
+    }
+    out
+}
+
+async fn device_export_csv(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
+    let stats = device_stats(&st.db, id).await?;
+    let sessions: Vec<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as("SELECT start_ts, end_ts FROM presence WHERE device_id=$1 ORDER BY start_ts DESC")
+        .bind(id)
+        .fetch_all(&st.db)
+        .await?;
+    // file name from the MAC (safe characters only)
+    let tag: String = stats["device"]["mac"].as_str().or(stats["device"]["ip"].as_str()).unwrap_or("device").chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let fname = format!("device-{}-{}.csv", tag.to_lowercase(), chrono::Local::now().format("%d-%m-%Y"));
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{fname}\"")),
+        ],
+        device_csv(&stats, &sessions),
     )
         .into_response())
 }
