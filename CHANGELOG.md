@@ -3,6 +3,18 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.10.2] – 2026-11-28 — Network impact measured
+
+### Added
+- **Network impact measurement** in the README: traffic captured with `tcpdump` and ping latency to five devices during vs. between scans, at 20 s and 10 s scan intervals (15 min each). Result: ~7–10 kbit/s, no measurable latency increase, 1 lost ping of ~13 700.
+- Test for the new minimum scan interval.
+
+### Changed
+- Minimum scan interval lowered from 15 s to 10 s.
+
+### Fixed
+- README described the network load inaccurately: a `/24` scan sends ~515 ARP requests (not ~256), the 50 packets/s limit is an average (peaks of 76/s were measured), and the scan interval is the pause *after* a scan, not the time between scan starts.
+
 ## [0.10.1] – 2026-11-28 — Screenshots
 
 ### Changed

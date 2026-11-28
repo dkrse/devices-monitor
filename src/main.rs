@@ -882,8 +882,8 @@ struct SettingsReq {
 
 async fn put_settings(State(st): State<AppState>, Json(r): Json<SettingsReq>) -> ApiResult {
     let before = load_settings(&st.db).await;
-    if !(15..=3600).contains(&r.scan_interval) {
-        return Err(bad("Scan interval must be 15–3600 s"));
+    if !(10..=3600).contains(&r.scan_interval) {
+        return Err(bad("Scan interval must be 10–3600 s"));
     }
     if !(1..=20).contains(&r.offline_after_misses) {
         return Err(bad("Missed scans must be 1–20"));
@@ -1223,7 +1223,7 @@ async fn scanner_loop(st: AppState) {
     let mut last_cleanup = std::time::Instant::now() - Duration::from_secs(86400);
     loop {
         let cfg = load_settings(&st.db).await;
-        let interval = cfg.scan_interval.max(15);
+        let interval = cfg.scan_interval.max(10);
         let grace = cfg.grace();
         match sqlx::query("SELECT id, cidr FROM networks WHERE enabled ORDER BY id").fetch_all(&st.db).await {
             Ok(nets) => {

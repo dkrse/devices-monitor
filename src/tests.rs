@@ -1636,3 +1636,15 @@ fn device_csv_handles_missing_values() {
     assert!(csv.contains(r#""connected","day","0:00:00""#));
     assert!(!csv.contains("null"));
 }
+
+#[tokio::test]
+async fn scan_interval_minimum_is_10_seconds() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let body = |i: i64| json!({"scan_interval": i, "offline_after_misses": 3, "retention_days": 365, "ping_interval": 30, "ping_fail_threshold": 3});
+    assert_eq!(call(&app, "PUT", "/api/settings", Some(&c), Some(body(9))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&app, "PUT", "/api/settings", Some(&c), Some(body(10))).await.0, StatusCode::OK);
+    let (_, j, _) = call(&app, "GET", "/api/settings", Some(&c), None).await;
+    assert_eq!(j["scan_interval"], 10);
+}

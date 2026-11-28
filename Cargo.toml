@@ -1,6 +1,6 @@
 [package]
 name = "devices-monitor"
-version = "0.10.1"
+version = "0.10.2"
 authors = ["krse"]
 license = "MIT"
 description = "Web app that monitors devices on the local network and how long they are connected"

@@ -10,7 +10,7 @@ Written in **Rust** (Axum + SQLx), stores data in **PostgreSQL**, runs in **Dock
 
 ## Features
 
-- **Continuous network scanning** with `nmap` ARP ping (default every 60 s, network `192.168.1.0/24`); any number of user-defined networks (CIDR).
+- **Continuous network scanning** with `nmap` ARP ping (default pause 60 s between scans, minimum 10 s, network `192.168.1.0/24`); any number of user-defined networks (CIDR).
 - **Devices identified by MAC address** – the IP may change, name, note and history stay with the device.
 - **Connected time** per device for today / this week / month / year / last 24 h / 7 d / 30 d / all time.
 - **Device detail**: custom name, note, **complete statistics** (connected time & availability per period, sessions, active days, hour-of-day and weekday profiles, ping), hourly / daily / weekly / monthly history, **day timeline** (00–24 h), recent sessions and **per-device CSV download**.
@@ -64,12 +64,41 @@ ARP scanning (and therefore MAC addresses) only works from inside the LAN, so th
 
 ## Network impact
 
-Scanning is deliberately gentle and never blocks the network:
+Scanning is deliberately gentle:
 
 - ARP requests only on the local segment – no port scanning, nothing sent to the internet;
-- rate-limited to 50 packets/s, max. 16 in parallel, 1 retry → a `/24` scan is ~256 tiny packets (~15 kB) per minute;
-- a few reverse-DNS lookups at the router;
-- ping monitoring sends one ICMP echo per watched device per interval.
+- `nmap` options `--max-rate 50 --max-parallelism 16 --max-retries 1` → a `/24` scan sends ~515 small ARP requests (most addresses are unused and get one retry) in ~11 s, i.e. ~22 kB;
+- reverse-DNS lookups at the router for hosts that are up;
+- ping monitoring sends one ICMP echo per watched device per ping interval;
+- the *scan interval* is the **pause after a scan**, so scans start every *interval + scan time* (≈ 11 s for a `/24`).
+
+### Measured
+
+Measured on a real home network (wired gigabit server, `/24`, ~20 devices online incl. Wi-Fi cameras and ESP IoT devices) on 28-11-2026.
+Traffic was captured with `tcpdump` on the server; latency was measured with `ping -i 0.5` to five devices for the whole time and split into samples taken **during** a scan and **between** scans (scan start / end from the `scans` table).
+
+**Traffic of the app** (ARP requests + replies, reverse DNS):
+
+| Scan interval | Duration | Scans | Scan starts every | Scan length | ARP requests / scan | Traffic | Peak |
+|---|---|---|---|---|---|---|---|
+| 20 s | 15 min | 29 | 31.5 s | 11.0 s | ~515 | 904 B/s ≈ 7.2 kbit/s | 76 packets/s |
+| 10 s | 15 min | 42 | 21.4 s | 11.3 s | ~515 | 1 276 B/s ≈ 10.2 kbit/s | – |
+
+On a 1 Gbit/s link that is ~0.001 % of the capacity. With the default 60 s interval the traffic is roughly a third of the 20 s value.
+
+**Latency (ping) during vs. between scans** – 10 s interval, 15 min, ~1 790 samples per device:
+
+| Device | Between scans: median / p95 / p99 | During a scan: median / p95 / p99 | Lost |
+|---|---|---|---|
+| Router (wired) | 0.71 / 0.90 / 1.00 ms | 0.65 / 0.84 / 0.95 ms | 0 / 0 |
+| NAS (wired) | 0.38 / 0.70 / 0.71 ms | 0.34 / 0.66 / 0.70 ms | 0 / 0 |
+| Wi-Fi access point | 0.41 / 0.70 / 0.71 ms | 0.34 / 0.66 / 0.70 ms | 0 / 0 |
+| ESP IoT device (Wi-Fi) | 1.75 / 3.87 / 4.98 ms | 1.64 / 4.00 / 5.42 ms | 0 / 1 |
+| IP camera | 0.49 / 0.70 / 0.76 ms | 0.44 / 0.69 / 1.00 ms | 0 / 0 |
+
+The 20 s run (8 min, ~950 samples per device) gave the same picture with no lost packets.
+**Result: no measurable effect** – latency during a scan is the same as between scans (differences of a few hundredths of a millisecond are noise), and of ~13 700 pings exactly one was lost (ESP device, which also shows 70–80 ms spikes without any scan).
+Not measured: throughput (would need a second test host) and the battery impact on sleeping Wi-Fi devices, which have to receive the ARP broadcasts.
 
 ## How it works
 
