@@ -1,6 +1,6 @@
 [package]
 name = "devices-monitor"
-version = "0.15.0"
+version = "0.19.0"
 authors = ["krse"]
 license = "MIT"
 description = "Web app that monitors devices on the local network and how long they are connected"
@@ -22,6 +22,8 @@ time = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+libc = "0.2"
+futures-util = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

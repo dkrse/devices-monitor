@@ -24,6 +24,10 @@ use eventlog::EventLog;
 mod features;
 use features::*;
 mod archive;
+mod lldp;
+use lldp::*;
+mod netwatch;
+use netwatch::*;
 
 #[derive(Clone)]
 struct AppState {
@@ -40,6 +44,10 @@ struct AppState {
     backup_dir: std::path::PathBuf,
     /// wakes the backup loop after the backup settings changed
     backup_now: Arc<Notify>,
+    /// wakes the internet check after its settings changed
+    internet_now: Arc<Notify>,
+    /// state of the LLDP/CDP listener ("listening", "not started", "not available: …")
+    lldp_status: Arc<std::sync::Mutex<String>>,
 }
 
 impl AppState {
@@ -56,6 +64,8 @@ impl AppState {
             scan_stalled: Default::default(),
             backup_dir,
             backup_now: Arc::new(Notify::new()),
+            internet_now: Arc::new(Notify::new()),
+            lldp_status: Arc::new(std::sync::Mutex::new("not started".into())),
         }
     }
 }
@@ -177,6 +187,66 @@ CREATE TABLE IF NOT EXISTS wake_schedules (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS wake_schedules_dev_idx ON wake_schedules(device_id);
+-- managed network devices announcing themselves via LLDP / CDP
+CREATE TABLE IF NOT EXISTS lldp_neighbors (
+    protocol TEXT NOT NULL,
+    chassis_id TEXT NOT NULL,
+    src_mac TEXT NOT NULL,
+    name TEXT,
+    description TEXT,
+    port_id TEXT,
+    port_desc TEXT,
+    mgmt_ip TEXT,
+    capabilities TEXT[] NOT NULL DEFAULT '{}',
+    ttl INT NOT NULL DEFAULT 120,
+    interface TEXT,
+    first_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (protocol, chassis_id)
+);
+-- internet connectivity checks and outages
+CREATE TABLE IF NOT EXISTS internet_checks (
+    id BIGSERIAL PRIMARY KEY,
+    ts TIMESTAMPTZ NOT NULL,
+    gateway_ms DOUBLE PRECISION,
+    cf_ms DOUBLE PRECISION,
+    google_ms DOUBLE PRECISION,
+    best_ms DOUBLE PRECISION,
+    results JSONB,
+    dns_ms DOUBLE PRECISION,
+    internet_ok BOOLEAN NOT NULL,
+    dns_ok BOOLEAN NOT NULL
+);
+CREATE INDEX IF NOT EXISTS internet_checks_ts_idx ON internet_checks(ts);
+-- 0.19: indexes for lookups by IP / MAC (IP conflicts, ping targets, LLDP), per-network scans and the ping retention
+CREATE INDEX IF NOT EXISTS devices_ip_idx ON devices(ip);
+CREATE INDEX IF NOT EXISTS devices_mac_idx ON devices(mac);
+CREATE INDEX IF NOT EXISTS scans_net_ts_idx ON scans(network_id, ts DESC);
+CREATE INDEX IF NOT EXISTS ping_ts_brin ON ping_results USING brin(ts);
+-- 0.17 -> 0.18: configurable targets
+ALTER TABLE internet_checks ADD COLUMN IF NOT EXISTS best_ms DOUBLE PRECISION;
+ALTER TABLE internet_checks ADD COLUMN IF NOT EXISTS results JSONB;
+CREATE TABLE IF NOT EXISTS internet_outages (
+    id BIGSERIAL PRIMARY KEY,
+    kind TEXT NOT NULL,
+    cause TEXT NOT NULL,
+    start_ts TIMESTAMPTZ NOT NULL,
+    end_ts TIMESTAMPTZ
+);
+-- open TCP ports found by the periodic port scan
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS ports_scanned_at TIMESTAMPTZ;
+-- last port scan attempt (also when the device did not answer)
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS ports_attempted_at TIMESTAMPTZ;
+UPDATE devices SET ports_attempted_at = ports_scanned_at WHERE ports_attempted_at IS NULL AND ports_scanned_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS device_ports (
+    device_id INT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    port INT NOT NULL,
+    proto TEXT NOT NULL,
+    service TEXT,
+    first_seen TIMESTAMPTZ NOT NULL,
+    last_seen TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (device_id, port, proto)
+);
 "#;
 
 fn hash_password(pw: &str) -> String {
@@ -198,6 +268,10 @@ struct Settings {
     ping_fail_threshold: i64,
     /// delete unknown (not approved, not monitored) devices not seen for this many days; 0 = off
     cleanup_unknown_days: i64,
+    /// LLDP / CDP: a network device is active while it was heard within this many seconds; 0 = not listening
+    lldp_timeout: i64,
+    /// port scan of every online device every N hours; 0 = off
+    port_scan_hours: i64,
     /// duration of the last scan round over all networks (s) – the real gap between two sightings
     /// is the pause plus this time
     round_secs: i64,
@@ -205,7 +279,7 @@ struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { scan_interval: 60, offline_after_misses: 3, retention_days: 365, ping_interval: 30, ping_fail_threshold: 3, cleanup_unknown_days: 0, round_secs: 0 }
+        Settings { scan_interval: 60, offline_after_misses: 3, retention_days: 365, ping_interval: 30, ping_fail_threshold: 3, cleanup_unknown_days: 0, lldp_timeout: 120, port_scan_hours: 24, round_secs: 0 }
     }
 }
 
@@ -239,6 +313,8 @@ async fn load_settings(db: &PgPool) -> Settings {
             "ping_interval" => s.ping_interval = v,
             "ping_fail_threshold" => s.ping_fail_threshold = v,
             "cleanup_unknown_days" => s.cleanup_unknown_days = v,
+            "lldp_timeout" => s.lldp_timeout = v,
+            "port_scan_hours" => s.port_scan_hours = v,
             "_round_ms" => s.round_secs = (v.max(0) + 999) / 1000,
             _ => {}
         }
@@ -293,6 +369,9 @@ async fn run(tz: String) {
     tokio::spawn(wake_scheduler_loop(state.clone()));
     tokio::spawn(scan_watchdog_loop(state.clone()));
     tokio::spawn(auto_backup_loop(state.clone()));
+    tokio::spawn(lldp_listener(state.clone()));
+    tokio::spawn(internet_loop(state.clone()));
+    tokio::spawn(port_scan_loop(state.clone()));
     let app = build_app(state);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.unwrap();
@@ -319,7 +398,8 @@ async fn shutdown_signal() {
 async fn connect_db(url: &str, tz: &str) -> Result<PgPool, sqlx::Error> {
     let tz = tz.replace('\'', "");
     PgPoolOptions::new()
-        .max_connections(10)
+        // 8 background loops + HTTP requests
+        .max_connections(16)
         .acquire_timeout(Duration::from_secs(10))
         .after_connect(move |conn, _| {
             let tz = tz.clone();
@@ -388,6 +468,11 @@ fn build_app(state: AppState) -> Router {
         .route("/api/backup.zip", get(download_archive))
         .route("/api/backup-settings", get(get_backup_settings).put(put_backup_settings))
         .route("/api/fs/dirs", get(list_dirs))
+        .route("/api/neighbors", get(list_neighbors))
+        .route("/api/internet", get(internet_status))
+        .route("/api/internet-settings", get(get_internet_settings).put(put_internet_settings))
+        .route("/api/devices/:id/ports", get(device_ports))
+        .route("/api/devices/:id/portscan", post(scan_device_ports))
         .route("/api/restore", post(restore).layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024)))
         .route("/api/export.csv", get(export_csv))
         .route("/api/log", get(read_log))
@@ -650,20 +735,28 @@ async fn fetch_devices(db: &PgPool, period: &str, network: Option<i32>) -> Resul
 async fn fetch_devices_where(db: &PgPool, period: &str, network: Option<i32>, only: Option<i32>) -> Result<Vec<Value>, AppError> {
     let g = grace_secs(db).await;
     let sql = format!(
-        "WITH ps AS (SELECT {PERIOD_SQL} AS s)
+        "WITH ps AS (SELECT {PERIOD_SQL} AS s),
+         -- connected time of all devices in one pass (instead of one sub-query per device)
+         conn AS (SELECT p.device_id, SUM(EXTRACT(EPOCH FROM (LEAST(p.end_ts, now()) - GREATEST(p.start_ts, ps.s)))) AS secs
+                  FROM presence p CROSS JOIN ps
+                  WHERE p.end_ts > ps.s AND ($4::int IS NULL OR p.device_id=$4)
+                  GROUP BY p.device_id)
          SELECT d.id, d.mac, d.ip, d.hostname, d.vendor, d.alias, d.network_id, n.name,
                 d.first_seen, d.last_seen,
                 d.last_seen > now() - make_interval(secs => $1) AS online,
-                COALESCE((SELECT SUM(EXTRACT(EPOCH FROM (LEAST(p.end_ts, now()) - GREATEST(p.start_ts, ps.s))))
-                          FROM presence p WHERE p.device_id=d.id AND p.end_ts > ps.s), 0)::float8 AS secs,
+                COALESCE(conn.secs, 0)::float8 AS secs,
                 (SELECT p.start_ts FROM presence p WHERE p.device_id=d.id ORDER BY p.end_ts DESC LIMIT 1) AS cur_start,
                 d.note, d.watch, d.ping, d.approved, d.ping_down,
                 -- another online device answered with the same IP in the same scan
                 (d.last_seen > now() - make_interval(secs => $1) AND EXISTS (
                     SELECT 1 FROM devices o WHERE o.ip=d.ip AND o.id<>d.id AND o.last_seen > now() - make_interval(secs => $1)
                       AND abs(EXTRACT(EPOCH FROM o.last_seen - d.last_seen)) < 5)) AS ip_conflict,
-                EXISTS (SELECT 1 FROM wake_schedules w WHERE w.device_id=d.id AND w.enabled) AS wake_scheduled
-         FROM devices d CROSS JOIN ps LEFT JOIN networks n ON n.id=d.network_id
+                EXISTS (SELECT 1 FROM wake_schedules w WHERE w.device_id=d.id AND w.enabled) AS wake_scheduled,
+                -- what the device announces itself as via LLDP / CDP (switch, access point, router …)
+                COALESCE((SELECT n.capabilities FROM lldp_neighbors n
+                          WHERE n.src_mac = d.mac OR n.chassis_id = d.mac OR (n.mgmt_ip IS NOT NULL AND n.mgmt_ip = d.ip)
+                          ORDER BY n.last_seen DESC LIMIT 1), '{{}}') AS net_caps
+         FROM devices d LEFT JOIN conn ON conn.device_id=d.id LEFT JOIN networks n ON n.id=d.network_id
          WHERE ($3::int IS NULL OR d.network_id=$3) AND ($4::int IS NULL OR d.id=$4)
          ORDER BY online DESC, secs DESC, d.ip"
     );
@@ -683,6 +776,7 @@ async fn fetch_devices_where(db: &PgPool, period: &str, network: Option<i32>, on
                 "watch": r.get::<bool,_>(14), "ping": r.get::<bool,_>(15),
                 "approved": r.get::<bool,_>(16), "ping_down": r.get::<bool,_>(17),
                 "ip_conflict": r.get::<bool,_>(18), "wake_scheduled": r.get::<bool,_>(19),
+                "net_caps": r.get::<Vec<String>,_>(20),
                 "random_mac": r.get::<Option<String>,_>(1).as_deref().map(is_random_mac).unwrap_or(false),
                 "online_since": if online { r.get::<Option<DateTime<Utc>>,_>(12) } else { None },
             })
@@ -986,6 +1080,8 @@ async fn get_settings(State(st): State<AppState>) -> ApiResult {
         "ping_interval": cfg.ping_interval,
         "ping_fail_threshold": cfg.ping_fail_threshold,
         "cleanup_unknown_days": cfg.cleanup_unknown_days,
+        "lldp_timeout": cfg.lldp_timeout,
+        "port_scan_hours": cfg.port_scan_hours,
     }))
     .into_response())
 }
@@ -998,6 +1094,8 @@ struct SettingsReq {
     ping_interval: Option<i64>,
     ping_fail_threshold: Option<i64>,
     cleanup_unknown_days: Option<i64>,
+    lldp_timeout: Option<i64>,
+    port_scan_hours: Option<i64>,
 }
 
 async fn put_settings(State(st): State<AppState>, Json(r): Json<SettingsReq>) -> ApiResult {
@@ -1023,7 +1121,17 @@ async fn put_settings(State(st): State<AppState>, Json(r): Json<SettingsReq>) ->
     if !valid_setting("cleanup_unknown_days", cleanup_unknown_days) {
         return Err(bad("Cleanup of unknown devices must be 0 (off) or 1–3650 days"));
     }
+    let lldp_timeout = r.lldp_timeout.unwrap_or(before.lldp_timeout);
+    if !valid_setting("lldp_timeout", lldp_timeout) {
+        return Err(bad("LLDP / CDP timeout must be 0 (off) or 30–86400 s"));
+    }
+    let port_scan_hours = r.port_scan_hours.unwrap_or(before.port_scan_hours);
+    if !valid_setting("port_scan_hours", port_scan_hours) {
+        return Err(bad("Port scan interval must be 0 (off) or 1–720 hours"));
+    }
     for (k, v) in [
+        ("port_scan_hours", port_scan_hours),
+        ("lldp_timeout", lldp_timeout),
         ("cleanup_unknown_days", cleanup_unknown_days),
         ("scan_interval", r.scan_interval),
         ("offline_after_misses", r.offline_after_misses),
@@ -1200,7 +1308,17 @@ fn parse_nmap_xml(xml: &str) -> Result<Vec<Host>, String> {
 async fn scan_network(db: &PgPool, log: &EventLog, net_id: i32, cidr: &str, grace: i64) -> Result<usize, String> {
     let t0 = std::time::Instant::now();
     let hosts = run_nmap(cidr).await?;
-    record_scan(db, log, net_id, &hosts, grace, Utc::now(), t0.elapsed().as_millis() as i32).await
+    let n = record_scan(db, log, net_id, &hosts, grace, Utc::now(), t0.elapsed().as_millis() as i32).await?;
+    // the router of this network: watch its MAC address
+    if let Some(gw) = default_gateway() {
+        let inside = cidr.parse::<ipnet::Ipv4Net>().ok().zip(gw.parse::<std::net::Ipv4Addr>().ok()).is_some_and(|(net, ip)| net.contains(&ip));
+        if inside {
+            if let Err(e) = check_gateway(db, log, &gw, &hosts, Utc::now()).await {
+                tracing::error!("gateway check: {e}");
+            }
+        }
+    }
+    Ok(n)
 }
 
 /// Store one scan result: upsert devices (keyed by MAC, IP may change) and extend/open presence sessions.
@@ -1222,20 +1340,24 @@ async fn record_scan(pool: &PgPool, log: &EventLog, net_id: i32, hosts: &[Host],
         if !seen.insert(key.clone()) {
             continue;
         }
-        let old_ip: Option<String> = sqlx::query_scalar("SELECT ip FROM devices WHERE device_key=$1")
-            .bind(&key)
-            .fetch_optional(&mut *db)
-            .await
-            .map_err(e)?;
-        let row = {
-            sqlx::query(
-            "INSERT INTO devices(device_key, mac, ip, hostname, vendor, network_id, first_seen, last_seen)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$7)
-             ON CONFLICT (device_key) DO UPDATE SET ip=EXCLUDED.ip,
-                hostname=COALESCE(EXCLUDED.hostname, devices.hostname),
-                vendor=COALESCE(EXCLUDED.vendor, devices.vendor),
-                network_id=EXCLUDED.network_id, last_seen=EXCLUDED.last_seen
-             RETURNING id, (xmax = 0) AS inserted, watch, state_online, COALESCE(alias, hostname, ip)",
+        // one round trip per host: the previous IP (snapshot before the upsert), the upsert and the
+        // extension of the device's current presence session (if it is within the grace period)
+        let row = sqlx::query(
+            "WITH old AS (SELECT ip FROM devices WHERE device_key=$1),
+             up AS (
+                INSERT INTO devices(device_key, mac, ip, hostname, vendor, network_id, first_seen, last_seen)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$7)
+                ON CONFLICT (device_key) DO UPDATE SET ip=EXCLUDED.ip,
+                   hostname=COALESCE(EXCLUDED.hostname, devices.hostname),
+                   vendor=COALESCE(EXCLUDED.vendor, devices.vendor),
+                   network_id=EXCLUDED.network_id, last_seen=EXCLUDED.last_seen
+                RETURNING id, (xmax = 0) AS inserted, watch, state_online, COALESCE(alias, hostname, ip) AS label),
+             ext AS (
+                UPDATE presence SET end_ts=$7 WHERE id = (
+                    SELECT p.id FROM presence p, up WHERE p.device_id = up.id ORDER BY p.end_ts DESC LIMIT 1)
+                AND end_ts > $7 - make_interval(secs => $8)
+                RETURNING 1)
+             SELECT up.id, up.inserted, up.watch, up.state_online, up.label, (SELECT ip FROM old), EXISTS (SELECT 1 FROM ext) FROM up",
         )
         .bind(&key)
         .bind(&h.mac)
@@ -1244,10 +1366,12 @@ async fn record_scan(pool: &PgPool, log: &EventLog, net_id: i32, hosts: &[Host],
         .bind(&h.vendor)
         .bind(net_id)
         .bind(now)
+        .bind(grace as f64)
         .fetch_one(&mut *db)
         .await
-        .map_err(e)?
-        };
+        .map_err(e)?;
+        let old_ip: Option<String> = row.get(5);
+        let extended: bool = row.get(6);
         let dev_id: i32 = row.get(0);
         let inserted: bool = row.get(1);
         let watch: bool = row.get(2);
@@ -1288,18 +1412,7 @@ async fn record_scan(pool: &PgPool, log: &EventLog, net_id: i32, hosts: &[Host],
             events.push(("ONLINE", format!("{} connected (IP {}, MAC {})", label, h.ip, h.mac.as_deref().unwrap_or("unknown"))));
         }
 
-        let updated = sqlx::query(
-            "UPDATE presence SET end_ts=$2 WHERE id = (
-                SELECT id FROM presence WHERE device_id=$1 ORDER BY end_ts DESC LIMIT 1)
-             AND end_ts > $2 - make_interval(secs => $3)",
-        )
-        .bind(dev_id)
-        .bind(now)
-        .bind(grace as f64)
-        .execute(&mut *db)
-        .await
-        .map_err(e)?;
-        if updated.rows_affected() == 0 {
+        if !extended {
             sqlx::query("INSERT INTO presence(device_id,start_ts,end_ts) VALUES($1,$2,$2)")
                 .bind(dev_id)
                 .bind(now)
@@ -1352,6 +1465,24 @@ async fn check_offline(db: &PgPool, log: &EventLog, grace: i64, now: DateTime<Ut
     Ok(rows.len())
 }
 
+/// Delete rows older than `days` in batches: short transactions and locks, also after a long
+/// downtime or a lowered retention (millions of ping results). Returns the number of deleted rows.
+async fn delete_older(db: &PgPool, table: &str, col: &str, days: i64) -> Result<u64, sqlx::Error> {
+    // table / column names come from the code, never from a request
+    let sql = format!("DELETE FROM {table} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {table} WHERE {col} < now() - make_interval(days => $1) LIMIT $2))");
+    let mut total = 0;
+    loop {
+        let n = sqlx::query(&sql).bind(days as i32).bind(RETENTION_BATCH).execute(db).await?.rows_affected();
+        total += n;
+        if n < RETENTION_BATCH as u64 {
+            return Ok(total);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+const RETENTION_BATCH: i64 = 20_000;
+
 async fn scanner_loop(st: AppState) {
     let mut last_cleanup = std::time::Instant::now() - Duration::from_secs(86400);
     loop {
@@ -1376,10 +1507,14 @@ async fn scanner_loop(st: AppState) {
         if last_cleanup.elapsed() > Duration::from_secs(3600) {
             last_cleanup = std::time::Instant::now();
             let days = cfg.retention_days;
-            let _ = sqlx::query("DELETE FROM presence WHERE end_ts < now() - make_interval(days => $1)").bind(days as i32).execute(&st.db).await;
-            let _ = sqlx::query("DELETE FROM scans WHERE ts < now() - make_interval(days => $1)").bind(days as i32).execute(&st.db).await;
-            let _ = sqlx::query("DELETE FROM ping_results WHERE ts < now() - make_interval(days => $1)").bind(days as i32).execute(&st.db).await;
-            let _ = sqlx::query("DELETE FROM auth_sessions WHERE expires_at < now()").execute(&st.db).await;
+            for (table, col) in [("presence", "end_ts"), ("scans", "ts"), ("ping_results", "ts"), ("internet_checks", "ts")] {
+                if let Err(err) = delete_older(&st.db, table, col, days).await {
+                    tracing::error!("retention {table}: {err}");
+                }
+            }
+            if let Err(err) = sqlx::query("DELETE FROM auth_sessions WHERE expires_at < now()").execute(&st.db).await {
+                tracing::error!("retention auth_sessions: {err}");
+            }
             // keep the newest IP row of every device, older ones follow the retention
             let _ = sqlx::query(
                 "DELETE FROM ip_history h WHERE h.ts < now() - make_interval(days => $1)
@@ -1388,6 +1523,8 @@ async fn scanner_loop(st: AppState) {
             .bind(days as i32)
             .execute(&st.db)
             .await;
+            let _ = sqlx::query("DELETE FROM lldp_neighbors WHERE last_seen < now() - make_interval(days => $1)").bind(days as i32).execute(&st.db).await;
+            let _ = sqlx::query("DELETE FROM internet_outages WHERE end_ts < now() - make_interval(days => $1)").bind(days as i32).execute(&st.db).await;
             if let Err(e) = cleanup_unknown(&st.db, &st.log, cfg.cleanup_unknown_days).await {
                 tracing::error!("cleanup unknown devices: {e}");
             }
@@ -1763,7 +1900,62 @@ fn fmt_ts(t: &DateTime<Utc>) -> String {
 }
 
 /// One CSV with several sections (summary, periods, daily, hour of day, weekday, sessions).
-fn device_csv(st: &Value, sessions: &[(DateTime<Utc>, DateTime<Utc>)]) -> String {
+/// Data of the device dialog that is not part of the statistics.
+#[derive(Default)]
+struct DeviceCsvExtra {
+    ports_scanned: Option<DateTime<Utc>>,
+    /// port, proto, service, open since
+    ports: Vec<(i32, String, Option<String>, DateTime<Utc>)>,
+    /// ip, since
+    ips: Vec<(String, DateTime<Utc>)>,
+    /// description, enabled, next run, last run
+    wakes: Vec<(String, bool, Option<DateTime<Utc>>, Option<DateTime<Utc>>)>,
+    /// protocol, name, capabilities, our port, last seen
+    neighbor: Option<(String, Option<String>, Vec<String>, Option<String>, DateTime<Utc>)>,
+}
+
+async fn device_csv_extra(db: &PgPool, id: i32) -> Result<DeviceCsvExtra, sqlx::Error> {
+    let ports_scanned: Option<DateTime<Utc>> = sqlx::query_scalar("SELECT ports_scanned_at FROM devices WHERE id=$1").bind(id).fetch_optional(db).await?.flatten();
+    let ports = sqlx::query_as("SELECT port, proto, service, first_seen FROM device_ports WHERE device_id=$1 ORDER BY proto, port").bind(id).fetch_all(db).await?;
+    let ips = sqlx::query_as("SELECT ip, ts FROM ip_history WHERE device_id=$1 ORDER BY ts DESC, id DESC").bind(id).fetch_all(db).await?;
+    let now = chrono::Local::now();
+    let wakes = sqlx::query("SELECT id, device_id, once_at, time_of_day, days, enabled, last_run, created_at FROM wake_schedules WHERE device_id=$1 ORDER BY id")
+        .bind(id)
+        .fetch_all(db)
+        .await?
+        .iter()
+        .map(|r| {
+            let w = WakeSched {
+                once_at: r.get("once_at"),
+                time_of_day: r.get("time_of_day"),
+                days: r.get("days"),
+                enabled: r.get("enabled"),
+                last_run: r.get("last_run"),
+                created_at: r.get("created_at"),
+            };
+            const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+            let desc = match (w.once_at, &w.time_of_day) {
+                (Some(at), _) => format!("once {}", fmt_ts(&at).get(..16).unwrap_or("")),
+                (None, t) => format!(
+                    "weekly {} {}",
+                    days_list(w.days).iter().map(|d| DAYS[(*d as usize).clamp(1, 7) - 1]).collect::<Vec<_>>().join(","),
+                    t.as_deref().unwrap_or("")
+                ),
+            };
+            (desc, w.enabled, next_occurrence(&w, &now), w.last_run)
+        })
+        .collect();
+    let neighbor = sqlx::query_as(
+        "SELECT n.protocol, n.name, n.capabilities, n.port_id, n.last_seen FROM lldp_neighbors n JOIN devices d ON d.id=$1
+         WHERE n.src_mac = d.mac OR n.chassis_id = d.mac OR (n.mgmt_ip IS NOT NULL AND n.mgmt_ip = d.ip) ORDER BY n.last_seen DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(DeviceCsvExtra { ports_scanned, ports, ips, wakes, neighbor })
+}
+
+fn device_csv(st: &Value, sessions: &[(DateTime<Utc>, DateTime<Utc>)], x: &DeviceCsvExtra) -> String {
     let d = &st["device"];
     let s = |v: &Value| match v {
         Value::String(x) => x.clone(),
@@ -1787,10 +1979,37 @@ fn device_csv(st: &Value, sessions: &[(DateTime<Utc>, DateTime<Utc>)]) -> String
         ("online", if d["online"].as_bool().unwrap_or(false) { "yes".into() } else { "no".into() }),
         ("approved", if d["approved"].as_bool().unwrap_or(false) { "yes".into() } else { "no".into() }),
         ("random_mac", if d["random_mac"].as_bool().unwrap_or(false) { "yes".into() } else { "no".into() }),
+        ("watch_online_offline", if d["watch"].as_bool().unwrap_or(false) { "yes".into() } else { "no".into() }),
+        ("ping_monitoring", if d["ping"].as_bool().unwrap_or(false) { "yes".into() } else { "no".into() }),
+        ("ping_down", if d["ping_down"].as_bool().unwrap_or(false) { "yes".into() } else { "no".into() }),
+        ("ip_conflict", if d["ip_conflict"].as_bool().unwrap_or(false) { "yes".into() } else { "no".into() }),
         ("first_seen", fmt_local(&d["first_seen"])),
         ("last_seen", fmt_local(&d["last_seen"])),
+        ("ports_scanned", x.ports_scanned.as_ref().map(fmt_ts).unwrap_or_default()),
     ] {
         row(&mut out, &["device", k, &v, ""]);
+    }
+    for (port, proto, service, since) in &x.ports {
+        let flag = if risky_port(*port) { "insecure" } else { "" };
+        row(&mut out, &["open_port", &format!("{port}/{proto}"), service.as_deref().unwrap_or(""), &format!("since {}{}", fmt_ts(since), if flag.is_empty() { String::new() } else { format!(" – {flag}") })]);
+    }
+    for (ip, since) in &x.ips {
+        row(&mut out, &["ip_history", ip, &fmt_ts(since), ""]);
+    }
+    for (desc, enabled, next, last) in &x.wakes {
+        let extra = format!(
+            "next {} · last {}",
+            next.as_ref().map(fmt_ts).unwrap_or_else(|| "–".into()),
+            last.as_ref().map(fmt_ts).unwrap_or_else(|| "–".into())
+        );
+        row(&mut out, &["wake_schedule", desc, if *enabled { "active" } else { "off" }, &extra]);
+    }
+    if let Some((proto, nname, caps, port, seen)) = &x.neighbor {
+        row(&mut out, &["network_device", "protocol", proto, ""]);
+        row(&mut out, &["network_device", "name", nname.as_deref().unwrap_or(""), ""]);
+        row(&mut out, &["network_device", "type", &caps.join(", "), ""]);
+        row(&mut out, &["network_device", "server_connected_to_port", port.as_deref().unwrap_or(""), ""]);
+        row(&mut out, &["network_device", "last_announcement", &fmt_ts(seen), ""]);
     }
     for k in STAT_PERIODS {
         let p = &st["periods"][k];
@@ -1847,7 +2066,7 @@ async fn device_export_csv(State(st): State<AppState>, Path(id): Path<i32>) -> A
             (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
             (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{fname}\"")),
         ],
-        device_csv(&stats, &sessions),
+        device_csv(&stats, &sessions, &device_csv_extra(&st.db, id).await?),
     )
         .into_response())
 }
@@ -1868,7 +2087,9 @@ async fn read_log(State(st): State<AppState>, Query(q): Query<LogQuery>) -> ApiR
 }
 
 async fn download_log(State(st): State<AppState>) -> ApiResult {
-    let text = std::fs::read_to_string(st.log.path()).unwrap_or_default();
+    // up to 10 MB: read on a blocking thread, not on an async worker
+    let path = st.log.path().to_path_buf();
+    let text = tokio::task::spawn_blocking(move || std::fs::read_to_string(path).unwrap_or_default()).await.unwrap_or_default();
     Ok((
         [
             (axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8"),

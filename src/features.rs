@@ -16,12 +16,17 @@ pub(crate) fn valid_setting(key: &str, v: i64) -> bool {
         "ping_interval" => (5..=3600).contains(&v),
         "ping_fail_threshold" => (1..=100).contains(&v),
         "cleanup_unknown_days" => v == 0 || (1..=3650).contains(&v),
+        "lldp_timeout" => v == 0 || (30..=86400).contains(&v),
+        // 0 = off in 0.17 backups
+        "internet_interval" => v == 0 || (10..=3600).contains(&v),
+        "internet_enabled" => v == 0 || v == 1,
+        "port_scan_hours" => v == 0 || (1..=720).contains(&v),
         _ => false,
     }
 }
 
 pub(crate) const SETTING_KEYS: &[&str] =
-    &["scan_interval", "offline_after_misses", "retention_days", "ping_interval", "ping_fail_threshold", "cleanup_unknown_days"];
+    &["scan_interval", "offline_after_misses", "retention_days", "ping_interval", "ping_fail_threshold", "cleanup_unknown_days", "lldp_timeout", "internet_interval", "internet_enabled", "port_scan_hours"];
 
 // ---------------- cleanup of unknown devices ----------------
 
@@ -152,6 +157,7 @@ pub(crate) async fn backup_json(db: &PgPool) -> Result<Value, sqlx::Error> {
     })
     .collect();
     let bcfg = load_backup_cfg(db).await;
+    let icfg = netwatch::load_internet_cfg(db).await;
     Ok(json!({
         "app": BACKUP_APP,
         "format": 1,
@@ -160,6 +166,7 @@ pub(crate) async fn backup_json(db: &PgPool) -> Result<Value, sqlx::Error> {
         "settings": set,
         // the directory is specific to this server and is not part of the backup
         "backup": {"frequency": bcfg.frequency, "history_days": bcfg.history_days},
+        "internet": {"targets": icfg.targets, "dns_name": icfg.dns_name},
         "ui": load_ui(db).await,
         "networks": nets,
         "devices": devs,
@@ -230,6 +237,7 @@ pub(crate) struct BackupFile {
     settings: serde_json::Map<String, Value>,
     ui: Option<Value>,
     backup: Option<Value>,
+    internet: Option<Value>,
     #[serde(default)]
     networks: Vec<BackupNet>,
     #[serde(default)]
@@ -261,7 +269,7 @@ pub(crate) async fn restore_stored(State(st): State<AppState>, Path(name): Path<
         return Err(bad("Invalid backup name"));
     }
     let dir = load_backup_cfg(&st.db).await.dir(&st);
-    let bytes = std::fs::read(dir.join(&name)).map_err(|_| not_found("Backup not found"))?;
+    let bytes = tokio::fs::read(dir.join(&name)).await.map_err(|_| not_found("Backup not found"))?;
     let v = if name.ends_with(".zip") {
         let (cfg, hist) = archive::read_archive(&bytes)?;
         restore_data(&st, &cfg, Some(hist)).await?
@@ -298,6 +306,19 @@ pub(crate) async fn restore_data(st: &AppState, config: &[u8], hist: Option<arch
         Some(Some(d)) if valid_history_days(d) => extra.push(put("backup_history_days", d.to_string())),
         None => {}
         Some(_) => skipped.push("backup history period".into()),
+    }
+    // internet check: ping targets + DNS name (enabled / interval are numeric settings)
+    if let Some(i) = &b.internet {
+        match i.get("targets").and_then(|t| t.as_array()).map(|a| netwatch::parse_targets(&a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))) {
+            Some(Ok(t)) => extra.push(put("internet_targets", t.join(","))),
+            Some(Err(_)) => skipped.push("internet ping targets".into()),
+            None => {}
+        }
+        match i.get("dns_name").and_then(|d| d.as_str()) {
+            Some(d) if netwatch::valid_dns_name(d) => extra.push(put("internet_dns", d.trim().to_string())),
+            Some(_) => skipped.push("internet DNS name".into()),
+            None => {}
+        }
     }
     for (k, v) in extra {
         sqlx::query("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value")
@@ -437,7 +458,14 @@ pub(crate) async fn restore_data(st: &AppState, config: &[u8], hist: Option<arch
         None => None,
     };
     tx.commit().await?;
-    let events = hist.as_ref().map(|h| st.log.merge(&h.events));
+    // merging rewrites the log file: on a blocking thread
+    let events = match hist.as_ref().map(|h| h.events.clone()) {
+        Some(text) => {
+            let log = st.log.clone();
+            Some(tokio::task::spawn_blocking(move || log.merge(&text)).await.unwrap_or(0))
+        }
+        None => None,
+    };
     st.by_hour_cache.lock().unwrap().clear();
     st.scan_now.notify_one();
     let hist_txt = history.as_ref().map_or(String::new(), |h| {
@@ -742,7 +770,7 @@ pub(crate) async fn download_backup(State(st): State<AppState>, Path(name): Path
         return Err(bad("Invalid backup name"));
     }
     let dir = load_backup_cfg(&st.db).await.dir(&st);
-    let data = std::fs::read(dir.join(&name)).map_err(|_| not_found("Backup not found"))?;
+    let data = tokio::fs::read(dir.join(&name)).await.map_err(|_| not_found("Backup not found"))?;
     let ct = if name.ends_with(".zip") { "application/zip" } else { "application/json; charset=utf-8" };
     Ok((
         [
@@ -1013,7 +1041,16 @@ const SCHED_COLS: &str = "id, device_id, once_at, time_of_day, days, enabled, la
 
 pub(crate) async fn list_wake_schedules(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
     device_exists(&st.db, id).await?;
-    let rows = sqlx::query(&format!("SELECT {SCHED_COLS} FROM wake_schedules WHERE device_id=$1 ORDER BY id")).bind(id).fetch_all(&st.db).await?;
+    // one-time schedules whose date has passed are not shown (the scheduler removes them)
+    let rows = sqlx::query(&format!(
+        "SELECT {SCHED_COLS} FROM wake_schedules WHERE device_id=$1
+           AND NOT (once_at IS NOT NULL AND once_at <= now() AND (NOT enabled OR last_run IS NOT NULL OR once_at < now() - make_interval(secs => $2)))
+         ORDER BY id"
+    ))
+    .bind(id)
+    .bind(WAKE_LATE_SECS as f64)
+    .fetch_all(&st.db)
+    .await?;
     Ok(Json(rows.iter().map(|r| sched_json(r.get("id"), &sched_from_row(r))).collect::<Vec<_>>()).into_response())
 }
 
@@ -1083,31 +1120,52 @@ pub(crate) async fn delete_wake_schedule(State(st): State<AppState>, Path(id): P
 }
 
 /// Execute due wake schedules. Returns the number of wakes attempted.
+/// Execute due wake schedules and remove one-time schedules whose date has passed
+/// (after they ran, or when they were missed / switched off) – each removal is logged.
+/// Returns the number of wakes attempted.
 pub(crate) async fn run_due_wakes<Tz: TimeZone>(st: &AppState, now: &DateTime<Tz>) -> Result<usize, sqlx::Error> {
-    let rows = sqlx::query(&format!("SELECT {SCHED_COLS} FROM wake_schedules WHERE enabled ORDER BY id")).fetch_all(&st.db).await?;
+    let rows = sqlx::query(&format!(
+        "SELECT {}, COALESCE(d.alias, d.hostname, d.ip) AS name FROM wake_schedules w JOIN devices d ON d.id = w.device_id ORDER BY w.id",
+        SCHED_COLS.split(", ").map(|c| format!("w.{c}")).collect::<Vec<_>>().join(", ")
+    ))
+    .fetch_all(&st.db)
+    .await?;
     let now_utc = now.with_timezone(&Utc);
+    let fmt = |t: DateTime<Utc>| t.with_timezone(&chrono::Local).format("%d-%m-%Y %H:%M").to_string();
     let mut n = 0;
     for r in &rows {
         let s = sched_from_row(r);
-        let Some(occ) = due_occurrence(&s, now) else {
-            // a one-time wake that was missed (app down) is switched off
-            if s.once_at.is_some_and(|a| (now_utc - a).num_seconds() > WAKE_LATE_SECS) {
-                sqlx::query("UPDATE wake_schedules SET enabled=FALSE WHERE id=$1").bind(r.get::<i32, _>("id")).execute(&st.db).await?;
+        let (id, dev, name): (i32, i32, String) = (r.get("id"), r.get("device_id"), r.get("name"));
+        if let Some(occ) = due_occurrence(&s, now) {
+            // mark first: a failing send is not retried every few seconds
+            sqlx::query("UPDATE wake_schedules SET last_run=$2 WHERE id=$1").bind(id).bind(now_utc).execute(&st.db).await?;
+            n += 1;
+            let when = fmt(occ);
+            match send_wol(&st.db, dev).await {
+                Ok((name, mac)) => st.log.write("WAKE", &format!("Scheduled wake ({when}): Wake-on-LAN sent to {name} (MAC {mac})")),
+                Err(e) => st.log.write("WAKE", &format!("Scheduled wake ({when}) of {name} (device #{dev}) failed: {}", e.1)),
+            }
+            if s.once_at.is_some() {
+                sqlx::query("DELETE FROM wake_schedules WHERE id=$1").bind(id).execute(&st.db).await?;
+                st.log.write("WAKE", &format!("One-time wake schedule of {name} ({when}) removed – it has run"));
             }
             continue;
-        };
-        let (id, dev): (i32, i32) = (r.get("id"), r.get("device_id"));
-        // mark first: a failing send is not retried every few seconds
-        sqlx::query("UPDATE wake_schedules SET last_run=$2, enabled = enabled AND once_at IS NULL WHERE id=$1")
-            .bind(id)
-            .bind(now_utc)
-            .execute(&st.db)
-            .await?;
-        n += 1;
-        let when = occ.with_timezone(&chrono::Local).format("%d-%m-%Y %H:%M");
-        match send_wol(&st.db, dev).await {
-            Ok((name, mac)) => st.log.write("WAKE", &format!("Scheduled wake ({when}): Wake-on-LAN sent to {name} (MAC {mac})")),
-            Err(e) => st.log.write("WAKE", &format!("Scheduled wake ({when}) of device #{dev} failed: {}", e.1)),
+        }
+        // one-time schedule in the past that will not run any more: switched off, already run,
+        // or missed by more than the allowed delay (the app was not running)
+        if let Some(at) = s.once_at {
+            let late = (now_utc - at).num_seconds();
+            if at <= now_utc && (!s.enabled || s.last_run.is_some() || late > WAKE_LATE_SECS) {
+                sqlx::query("DELETE FROM wake_schedules WHERE id=$1").bind(id).execute(&st.db).await?;
+                let why = if s.last_run.is_some() {
+                    "it has run"
+                } else if !s.enabled {
+                    "the date has passed, it was switched off"
+                } else {
+                    "the date has passed without waking (the app was not running)"
+                };
+                st.log.write("WAKE", &format!("One-time wake schedule of {name} ({}) removed – {why}", fmt(at)));
+            }
         }
     }
     Ok(n)

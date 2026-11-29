@@ -11,7 +11,9 @@
 //! - `events.log`        – event log lines of the period
 
 use super::*;
+use futures_util::TryStreamExt;
 use std::io::{Read, Write};
+use std::fmt::Write as _;
 
 pub(crate) const ARCHIVE_FORMAT: i64 = 2;
 /// limits when reading an uploaded archive (zip bomb protection)
@@ -42,31 +44,32 @@ pub(crate) async fn build_archive(st: &AppState, history_days: i64) -> Result<Ve
     let config = backup_json(db).await.map_err(e)?;
     let users: Vec<(String, String)> = sqlx::query_as("SELECT username, password_hash FROM users ORDER BY id").fetch_all(db).await.map_err(e)?;
 
+    // rows are streamed straight into the CSV text (no intermediate Vec of a year of history)
     let mut presence = String::from("device_key,start,end\n");
-    let rows: Vec<(String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+    let mut n_presence = 0;
+    let mut rows = sqlx::query_as::<_, (String, DateTime<Utc>, DateTime<Utc>)>(
         "SELECT d.device_key, p.start_ts, p.end_ts FROM presence p JOIN devices d ON d.id=p.device_id WHERE p.end_ts >= $1 ORDER BY p.start_ts, p.id",
     )
     .bind(since)
-    .fetch_all(db)
-    .await
-    .map_err(e)?;
-    let n_presence = rows.len();
-    for (k, a, b) in &rows {
-        presence.push_str(&format!("{k},{},{}\n", ts(a), ts(b)));
+    .fetch(db);
+    while let Some((k, a, b)) = rows.try_next().await.map_err(e)? {
+        let _ = writeln!(presence, "{k},{},{}", ts(&a), ts(&b));
+        n_presence += 1;
     }
+    drop(rows);
 
     let mut ping = String::from("device_key,ts,rtt_ms\n");
-    let rows: Vec<(String, DateTime<Utc>, Option<f64>)> = sqlx::query_as(
+    let mut n_ping = 0;
+    let mut rows = sqlx::query_as::<_, (String, DateTime<Utc>, Option<f64>)>(
         "SELECT d.device_key, r.ts, r.rtt_ms FROM ping_results r JOIN devices d ON d.id=r.device_id WHERE r.ts >= $1 ORDER BY r.ts, r.id",
     )
     .bind(since)
-    .fetch_all(db)
-    .await
-    .map_err(e)?;
-    let n_ping = rows.len();
-    for (k, t, rtt) in &rows {
-        ping.push_str(&format!("{k},{},{}\n", ts(t), rtt.map(|r| r.to_string()).unwrap_or_default()));
+    .fetch(db);
+    while let Some((k, t, rtt)) = rows.try_next().await.map_err(e)? {
+        let _ = writeln!(ping, "{k},{},{}", ts(&t), rtt.map(|r| r.to_string()).unwrap_or_default());
+        n_ping += 1;
     }
+    drop(rows);
 
     // IP history: the period plus the IP each device had at its start
     let mut ips = String::from("device_key,ip,ts\n");
@@ -85,22 +88,23 @@ pub(crate) async fn build_archive(st: &AppState, history_days: i64) -> Result<Ve
     }
 
     let mut scans = String::from("network_cidr,ts,online_count,duration_ms\n");
-    let rows: Vec<(String, DateTime<Utc>, i32, i32)> = sqlx::query_as(
+    let mut n_scans = 0;
+    let mut rows = sqlx::query_as::<_, (String, DateTime<Utc>, i32, i32)>(
         "SELECT n.cidr, s.ts, s.online_count, s.duration_ms FROM scans s JOIN networks n ON n.id=s.network_id WHERE s.ts >= $1 ORDER BY s.ts, s.id",
     )
     .bind(since)
-    .fetch_all(db)
-    .await
-    .map_err(e)?;
-    let n_scans = rows.len();
-    for (c, t, o, d) in &rows {
-        scans.push_str(&format!("{c},{},{o},{d}\n", ts(t)));
+    .fetch(db);
+    while let Some((c, t, o, d)) = rows.try_next().await.map_err(e)? {
+        let _ = writeln!(scans, "{c},{},{o},{d}", ts(&t));
+        n_scans += 1;
     }
+    drop(rows);
 
     let from_local = from.map(|f| f.with_timezone(&chrono::Local).naive_local());
-    let events: String = st
-        .log
-        .read_all()
+    // the log file can be 10 MB: read it on a blocking thread
+    let log = st.log.clone();
+    let all_events = tokio::task::spawn_blocking(move || log.read_all()).await.map_err(|e| e.to_string())?;
+    let events: String = all_events
         .lines()
         .filter(|l| match (from_local, eventlog::parse_line(l)) {
             (None, Some(_)) => true,

@@ -3,6 +3,50 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.19.0] – 2026-11-29 — Speed, efficiency, stability
+
+Measured on a synthetic database with 500 devices and a year of history (see README → Performance).
+
+### Changed
+- **Device list**: connected time of all devices is summed in one pass instead of one sub-query per device – *all time* 399 → 83 ms, *this year* 362 → 129 ms, CSV export of all devices 347 → 83 ms.
+- **Recording a scan**: one database round trip per host instead of three (previous IP, upsert and extension of the current session in one statement) – a scan of 500 hosts takes ≈ 0.3 s.
+- **New indexes**: `devices(ip)`, `devices(mac)` (IP conflicts, ping targets, LLDP), `scans(network_id, ts)`, BRIN on `ping_results(ts)` (retention).
+- **Retention** deletes in batches of 20 000 rows (short transactions / locks, also after a long downtime or lowered retention), errors are logged instead of ignored; `internet_checks` joined the batch cleanup.
+- **Backup archive**: history rows are streamed into the CSV files instead of being loaded into memory first; reading the event log (archive, download, restore merge) and backup files no longer blocks async worker threads.
+- Database pool 10 → 16 connections (8 background loops + requests).
+- UI: the device name column wraps its badges, so the *details · wake* column is no longer cut off at 1440 px; checkbox labels in settings forms are on one line; the *lost checks* chart no longer shows "0 %" on every grid line.
+- UI: only one refresh at a time – a slow request no longer piles up behind the 30 s timer; a tab switch during a refresh runs it once more afterwards.
+
+### Documentation
+- README: *Performance* section with measurements; new screenshots of all pages (fictional demo data, IPs / MACs masked) incl. the new *Internet* tab, open ports and LLDP devices.
+
+### Fixed
+- **LLDP / CDP listener**: a socket error ended the receive thread for good while the status still said *listening*; the socket is now reopened after 30 s, the status shows when the listener stopped, a full queue drops frames instead of blocking, and the on/off setting is read at most every 30 s instead of once per frame.
+- **Port scan**: a failing nmap run (one chunk of 16 hosts) aborted the whole round and the same hosts were retried every 10 minutes; now the round continues, every tried host waits for the next interval (new column `ports_attempted_at`), the port scan has its own 5 min timeout and a manual *Scan ports now* never runs in parallel with the periodic scan.
+
+## [0.18.0] – 2026-11-29 — Internet check settings, complete device CSV
+
+### Added
+- **Settings → Internet monitoring**: switch on / off, check interval (10–3600 s), **1–5 IP addresses to ping** (IPv4 / IPv6; the internet works when at least one answers; names are refused because they would depend on DNS) and the **host name for the DNS check**; *Reset to defaults* (60 s, 1.1.1.1, 8.8.8.8, www.google.com). Saved automatically, a change starts the next check at once and is logged. Part of the backup.
+- *Internet* tab shows every ping target of the last check; the chart uses the fastest answer.
+- **Device CSV** now contains everything of the device dialog: watch / ping / ping down / IP conflict flags, last port scan, **open ports** (service, open since, *insecure*), **IP history**, **wake schedules** (active / off, next and last run) and the **LLDP / CDP** data (type, name, port this server is connected to).
+
+### Changed
+- The internet check interval moved from *Scanning* to the new card; a 0.17 interval of 0 is read as *off*.
+
+## [0.17.0] – 2026-11-29 — Internet monitoring, open ports, router MAC watch
+
+### Added
+- **Internet monitoring** – new *Internet* tab: every N seconds (setting *Internet check every N seconds*, default 60, 0 = off) a ping to the router, 1.1.1.1 and 8.8.8.8 and a DNS lookup. Status, availability 24 h / 7 d / 30 d, outages in 30 days, response time and lost-check charts (24 h / 7 days / 30 days), last check values, the router (IP, MAC, since). Outages (after 2 failed checks in a row) with cause: *router does not respond* (problem at home) or *router responds, the connection behind it does not* (internet provider); DNS-only outages separately. `INTERNET` log events with duration.
+- **Open ports** – periodic TCP SYN scan of the 100 most common ports of online devices (setting *Port scan … every N hours*, default 24, 0 = off), *Scan ports now* in the device detail, list with service, open since, links to web interfaces and an *insecure* badge (telnet, FTP, ADB, VNC, RDP, …). The first scan is stored silently, later new and closed ports are logged (`PORT`).
+- **Router MAC watch** – the router IP (default gateway of the host) is checked after each scan: a different MAC, or several MACs at once, is logged as `SECURITY` (possible ARP spoofing / second router or DHCP server).
+
+## [0.16.0] – 2026-11-29 — LLDP / CDP network devices
+
+### Added
+- **Discovery of managed network devices via LLDP and CDP**: a raw-socket listener (needs `network_mode: host` + `NET_RAW`, already set) receives the announcements that managed switches, access points, routers and IP phones send periodically (the interval is set on the device, typically 30 s). **Setting** *Network devices (LLDP / CDP): active while heard within N seconds* (default 120, 30–86400; 0 = do not listen). *Networks* page: name, model / software, type (switch, access point, router, phone …), management IP, MAC, the port of the neighbor this server is connected to, interface, last seen (active while heard within the set time), link to the matching scanned device; listener status. Device list: badge *switch* / *access point* / *router* / *phone*. First discovery is logged as `NEIGHBOR`. Old entries follow the history retention.
+- Unmanaged switches send nothing and stay invisible – the UI says so.
+
 ## [0.15.0] – 2026-11-29 — Full backup archive
 
 ### Added
@@ -15,6 +59,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Automatic backups write `auto-backup-YYYY-MM-DD.zip`; default frequency is **weekly**.
 - **Backups are never deleted automatically** – the "backups to keep" setting is removed.
 - *Download backup* downloads the archive; `GET /api/backup` still returns the settings-only JSON.
+- **One-time wake schedules whose date has passed are deleted** (after they ran, when they were switched off, or when they were missed by more than 10 min) and every removal is logged as `WAKE` ("One-time wake schedule of … removed – …"); the device dialog no longer shows them.
 - No emoji in the UI (they need a colour-emoji font that servers and minimal systems often lack): the *wake* badge in the device list is plain text, the directory picker uses an SVG folder icon.
 
 ### Documentation

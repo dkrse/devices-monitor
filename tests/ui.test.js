@@ -12,7 +12,12 @@ const ctx = new Function("ui", src + "\nreturn {fdate, isoDay, isoToDmy, parseDm
 let ui = {};
 const H = ctx(ui);
 H.paginate10 = (l, p, e, cb) => H.paginate(l, p, e, cb, 10);
-let n = 0; const t = (name, f) => { f(); n++; console.log("ok -", name); };
+let n = 0; const pending = [];
+// sync or async test; async ones are awaited before the summary (a failure exits non-zero)
+const t = (name, f) => {
+  const r = f(), ok = () => { n++; console.log("ok -", name); };
+  if (r && typeof r.then === "function") pending.push(r.then(ok, e => { console.error("FAIL -", name); throw e; })); else ok();
+};
 
 t("fdate is dd-mm-yyyy", () => assert.strictEqual(H.fdate(new Date(2026, 0, 5)), "05-01-2026"));
 t("isoToDmy", () => assert.strictEqual(H.isoToDmy("2026-11-28"), "28-11-2026"));
@@ -248,4 +253,93 @@ t("no silent failures: sessions, scan, approve, delete network", () => {
 t("no emoji in the UI (they need a colour-emoji font)", () => {
   assert.ok(!/[\u{1F300}-\u{1FAFF}\u{23F0}-\u{23FA}]/u.test(html), "emoji found");
 });
-console.log(`\n${n} UI tests passed`);
+// ---- v0.16: LLDP / CDP ----
+const NT = new Function("const esc = s => String(s);\n" + grab("netTag") + "\nreturn netTag;")();
+t("netTag shows what a device announces itself as", () => {
+  assert.strictEqual(NT([]), ""); assert.strictEqual(NT(undefined), ""); assert.strictEqual(NT(["station"]), "");
+  assert.ok(NT(["switch", "router"]).includes(">switch<"));
+  assert.ok(NT(["access point"]).includes(">access point<"));
+  assert.ok(NT(["other", "router"]).includes(">router<") && NT(["other", "router"]).includes("other, router"));
+});
+t("networks page lists LLDP / CDP devices and explains unmanaged switches", () => {
+  const sec = html.split('data-page="networks"')[1].split("</section>")[0];
+  assert.ok(sec.includes('id="nbBody"') && sec.includes('id="nbStatus"') && /Unmanaged switches send nothing/.test(sec));
+  assert.ok(/state\.tab==="networks"\) \{ await loadNetworks\(\); loadNeighbors\(\)/.test(script));
+  assert.ok(grab("loadNeighbors").includes("openDevice(${n.device_id})"));
+  assert.ok(grab("renderDevices").includes("netTag(x.net_caps)"));
+  const kinds = new Function(script.match(/^const LOGKINDS = .*$/m)[0] + "\nreturn LOGKINDS;")().map(k => k[0]);
+  assert.ok(kinds.includes("NEIGHBOR") && html.includes(".k-NEIGHBOR{"));
+});
+t("LLDP / CDP timeout is a setting, no hard-coded interval in the UI", () => {
+  assert.ok(/name="lldp_timeout" type="number" min="0" max="86400"/.test(html));
+  assert.ok(/lldp_timeout:\+f\.lldp_timeout\.value/.test(script));
+  assert.ok(!html.includes("~30 s"));
+  assert.ok(grab("loadNeighbors").includes("${r.timeout} s"));
+});
+// ---- v0.17: internet, ports, router ----
+const PL = new Function(grab("portLink") + "\nreturn portLink;")();
+t("portLink builds links for web ports only", () => {
+  assert.strictEqual(PL("192.168.1.64", {port:80, proto:"tcp", service:"http"}), "http://192.168.1.64/");
+  assert.strictEqual(PL("192.168.1.64", {port:443, proto:"tcp", service:"https"}), "https://192.168.1.64/");
+  assert.strictEqual(PL("192.168.1.103", {port:5001, proto:"tcp", service:"commplex-link"}), "https://192.168.1.103:5001/");
+  assert.strictEqual(PL("192.168.1.10", {port:8080, proto:"tcp", service:"http-proxy"}), "http://192.168.1.10:8080/");
+  assert.strictEqual(PL("192.168.1.10", {port:8123, proto:"tcp", service:null}), "http://192.168.1.10:8123/");
+  assert.strictEqual(PL("192.168.1.10", {port:9999, proto:"tcp", service:"https-alt"}), "https://192.168.1.10:9999/");
+  assert.strictEqual(PL("192.168.1.10", {port:554, proto:"tcp", service:"rtsp"}), null);
+  assert.strictEqual(PL("192.168.1.10", {port:22, proto:"tcp", service:"ssh"}), null);
+  assert.strictEqual(PL("192.168.1.10", {port:80, proto:"udp", service:"http"}), null);
+});
+t("internet tab, port section, settings and log kinds", () => {
+  assert.ok(html.includes('<button data-tab="internet">Internet</button>') && html.includes('data-page="internet"'));
+  for (const id of ["inTiles", "cInet", "cLoss", "inLast", "inOut", "inOff", "inHours"]) assert.ok(html.includes(`id="${id}"`), id);
+  assert.ok(/state\.tab==="internet"\) await loadInternet\(\)/.test(script));
+  for (const id of ["mPorts", "mPortScan", "mPortsInfo"]) assert.ok(html.includes(`id="${id}"`), id);
+  assert.ok(/!== state\.devId/.test(grab("loadPorts")) && grab("openDevice").includes("loadPorts()"));
+  assert.ok(/name="port_scan_hours" type="number" min="0" max="720"/.test(html));
+  assert.ok(/port_scan_hours:\+f\.port_scan_hours\.value/.test(script));
+  const kinds = new Function(script.match(/^const LOGKINDS = .*$/m)[0] + "\nreturn LOGKINDS;")().map(k => k[0]);
+  for (const k of ["INTERNET", "PORT", "SECURITY"]) { assert.ok(kinds.includes(k), k); assert.ok(html.includes(`.k-${k}{`), k); }
+});
+const F2 = new Function(script.match(/^const fms = .*$/m)[0] + "\n" + script.match(/^const pctTxt = .*$/m)[0] + "\nreturn {fms, pctTxt};")();
+t("latency and availability formatting", () => {
+  assert.strictEqual(F2.fms(null), "–"); assert.strictEqual(F2.fms(4.26), "4.3 ms"); assert.strictEqual(F2.fms(23.6), "24 ms");
+  assert.strictEqual(F2.pctTxt(null), "–"); assert.strictEqual(F2.pctTxt(100), "100 %"); assert.strictEqual(F2.pctTxt(99.996), "100 %"); assert.strictEqual(F2.pctTxt(99.5), "99.50 %");
+});
+// ---- v0.18: internet settings ----
+t("settings: internet monitoring card – on/off, interval, ping targets, DNS name", () => {
+  const card = html.split("<h2>Internet monitoring</h2>")[1].split('<div class="card">')[0];
+  for (const id of ["inetOn", "inetInterval", "inetTargets", "inetDns", "inetDefaults"]) assert.ok(card.includes(`id="${id}"`), id);
+  assert.ok(/id="inetInterval" type="number" min="10" max="3600"/.test(card));
+  assert.ok(!html.includes('name="internet_interval"'), "moved out of the scanning form");
+  assert.ok(grab("loadSettings").includes("loadInternetSettings()"));
+  assert.ok(/inetTargets"\)\.onchange = e => saveInternet\(\{targets: splitTargets/.test(script));
+  assert.ok(grab("loadInternet").includes("L.targets"), "last check shows every target");
+});
+t("splitTargets", () => {
+  const S = new Function(script.match(/^const splitTargets = .*$/m)[0] + "\nreturn splitTargets;")();
+  assert.deepStrictEqual(S("1.1.1.1, 8.8.8.8"), ["1.1.1.1", "8.8.8.8"]);
+  assert.deepStrictEqual(S(" 9.9.9.9;1.0.0.1\n8.8.4.4 "), ["9.9.9.9", "1.0.0.1", "8.8.4.4"]);
+  assert.deepStrictEqual(S(""), []); assert.deepStrictEqual(S(null), []);
+});
+// ---- v0.19 ----
+t("refresh never runs twice at the same time, a call during a refresh runs once more afterwards", async () => {
+  const src = script.match(/^let refreshing = null, refreshAgain = false;[\s\S]*?^}$/m)[0];
+  let runs = 0, release;
+  const doRefresh = () => { runs++; return new Promise(r => release = r); };
+  const R = new Function("doRefresh", src + "\nreturn refresh;")(doRefresh);
+  R(); R(); R();
+  assert.strictEqual(runs, 1, "only one refresh in flight");
+  release(); await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(runs, 2, "the calls during the refresh are merged into one more run");
+  release(); await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(runs, 2);
+});
+t("layout: device name cell wraps (badges must not push the actions out), checkbox labels in forms are one line", () => {
+  assert.ok(/td\.nm\{white-space:normal/.test(html) && grab("renderDevices").includes('<td class="nm">'));
+  assert.ok(/\.form label\.chk\{display:flex/.test(html));
+});
+t("loss chart has a minimal axis so 0 % is not repeated on every grid line", () => {
+  assert.ok(/minMax=1e-9/.test(grab("barChart")) && /Math\.max\(minMax, \.\.\.values\)/.test(grab("barChart")));
+  assert.ok(grab("loadInternet").includes("minMax: 4"));
+});
+Promise.all(pending).then(() => console.log(`\n${n} UI tests passed`), e => { console.error(e); process.exit(1); });

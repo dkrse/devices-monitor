@@ -30,6 +30,8 @@ th{color:var(--mut);font-weight:500;font-size:12px;cursor:pointer;user-select:no
 tbody tr:hover{background:var(--panel2)}
 td.num{text-align:right;font-variant-numeric:tabular-nums}
 .tw{overflow-x:auto}
+td.nm{white-space:normal;min-width:170px}td.nm .tag{white-space:nowrap}
+.form label.chk{display:flex;color:var(--text);font-size:inherit}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--off);margin-right:6px}
 .dot.on{background:var(--ok);box-shadow:0 0 6px var(--ok)}
 .mut{color:var(--mut)}
@@ -77,7 +79,7 @@ canvas{width:100%;height:220px;display:block}
 .tl-ax{position:relative;height:16px;font-size:11px;color:var(--mut)}
 .tl-ax span{position:absolute;transform:translateX(-50%)}
 .tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:4px;border:1px solid var(--line);color:var(--mut);margin-left:4px}
-.k-NEW{color:#e3b341}.k-ONLINE{color:var(--ok)}.k-OFFLINE{color:var(--warn)}.k-SYSTEM{color:var(--mut)}.k-PING_DOWN{color:var(--warn)}.k-PING_UP{color:var(--ok)}.k-IP_CHANGE{color:#58a6ff}.k-WAKE{color:#a371f7}
+.k-NEW{color:#e3b341}.k-ONLINE{color:var(--ok)}.k-OFFLINE{color:var(--warn)}.k-SYSTEM{color:var(--mut)}.k-PING_DOWN{color:var(--warn)}.k-PING_UP{color:var(--ok)}.k-IP_CHANGE{color:#58a6ff}.k-WAKE{color:#a371f7}.k-NEIGHBOR{color:#58a6ff}.k-INTERNET{color:#e3b341}.k-PORT{color:#58a6ff}.k-SECURITY{color:var(--errfg);font-weight:600}
 .tag.unk{color:#e3b341;border-color:#e3b341}.tag.down{color:var(--warn);border-color:var(--warn)}.tag.rnd{color:#a371f7;border-color:#a371f7}.tag.conf{color:var(--errfg);border-color:var(--errfg)}
 .tile.click{cursor:pointer}.tile.click:hover{border-color:var(--acc)}
 .chk{display:flex;gap:6px;align-items:center;color:var(--text)}
@@ -105,6 +107,7 @@ canvas{width:100%;height:220px;display:block}
   <nav id="nav">
     <button data-tab="overview" class="active">Overview</button>
     <button data-tab="devices">Devices</button>
+    <button data-tab="internet">Internet</button>
     <button data-tab="networks">Networks</button>
     <button data-tab="log">Log</button>
     <button data-tab="settings">Settings</button>
@@ -165,6 +168,32 @@ canvas{width:100%;height:220px;display:block}
   </div>
 </section>
 
+<section data-page="internet" class="hidden">
+  <div id="inOff" class="card hidden"><h2>Internet</h2><p class="mut">Internet monitoring is switched off – switch it on in <i>Settings → Internet monitoring</i>.</p></div>
+  <div id="inOn">
+    <div class="tiles" id="inTiles"></div>
+    <div class="grid2">
+      <div class="card">
+        <h2>Response time of the internet – <span id="inRange">24 h</span></h2>
+        <div class="row" style="margin-bottom:6px"><span class="seg" id="inHours"></span><span class="mut small" id="inLegend"></span></div>
+        <canvas id="cInet" style="height:200px"></canvas>
+        <div class="mut small" style="margin:10px 0 2px">Lost checks (%)</div>
+        <canvas id="cLoss" style="height:90px"></canvas>
+      </div>
+      <div class="card">
+        <h2>Last check</h2>
+        <div class="stats4" id="inLast"></div>
+        <div class="mut small" id="inGw"></div>
+        <p class="mut small" id="inHow"></p>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Outages</h2>
+      <div class="tw"><table><thead><tr><th>What</th><th>From</th><th>To</th><th class="num">Duration</th><th>Cause</th></tr></thead><tbody id="inOut"></tbody></table></div>
+    </div>
+  </div>
+</section>
+
 <section data-page="networks" class="hidden">
   <div class="card">
     <h2>Monitored networks</h2>
@@ -182,6 +211,16 @@ canvas{width:100%;height:220px;display:block}
     </form>
     <div id="netMsg" class="msg"></div>
   </div>
+  <div class="card">
+    <h2>Network devices (LLDP / CDP)</h2>
+    <p class="mut small" style="margin-top:0">Managed switches, access points, routers and IP phones announce themselves periodically via LLDP or CDP (how often is set on the device itself, typically every 30 s); the list also shows to which of their ports this server is connected. How long a device stays active without an announcement, or switching the listening off, is set in <i>Settings</i>.
+      <b>Unmanaged switches send nothing and cannot be discovered</b> – they are invisible on the network.</p>
+    <div class="mut small" id="nbStatus" style="margin-bottom:8px"></div>
+    <div class="tw"><table>
+      <thead><tr><th>Name</th><th>Type</th><th>IP</th><th>MAC</th><th>Our port</th><th>Protocol</th><th>Last seen</th></tr></thead>
+      <tbody id="nbBody"></tbody>
+    </table></div>
+  </div>
 </section>
 
 <section data-page="settings" class="hidden">
@@ -194,10 +233,24 @@ canvas{width:100%;height:220px;display:block}
         <label>Keep history (days)<input name="retention_days" type="number" min="7" max="3650"></label>
         <label>Ping interval for monitored devices (seconds)<input name="ping_interval" type="number" min="5" max="3600"></label>
         <label>Log "ping down" after this many failed pings in a row<input name="ping_fail_threshold" type="number" min="1" max="100"></label>
+        <label>Port scan of online devices every N hours (0 = off)<input name="port_scan_hours" type="number" min="0" max="720"></label>
+        <label>Network devices (LLDP / CDP): active while heard within this many seconds (0 = do not listen)<input name="lldp_timeout" type="number" min="0" max="86400"></label>
         <label>Delete unknown devices not seen for this many days (0 = off)<input name="cleanup_unknown_days" type="number" min="0" max="3650"></label>
         <p class="mut small" style="margin:0">Only devices that are not approved and have no watch, ping or wake schedule are removed – typically old duplicates of phones with a random (private) MAC address.</p>
         <p class="mut small" style="margin:0">Changes are saved automatically.</p>
       </form>
+    </div>
+    <div class="card">
+      <h2>Internet monitoring</h2>
+      <form class="form" id="inetForm" onsubmit="return false" style="max-width:none">
+        <label class="chk"><input type="checkbox" id="inetOn"> Check the internet connection</label>
+        <label>Check every N seconds (10–3600)<input id="inetInterval" type="number" min="10" max="3600" style="width:120px"></label>
+        <label>IP addresses to ping (1–5, separated by commas) – the internet works when at least one answers
+          <input id="inetTargets" placeholder="1.1.1.1, 8.8.8.8"></label>
+        <label>Host name for the DNS check<input id="inetDns" placeholder="www.google.com"></label>
+        <div class="row" style="margin:0"><button class="b sec" id="inetDefaults" type="button">Reset to defaults</button><span class="mut small" id="inetDefTxt"></span></div>
+      </form>
+      <p class="mut small" style="margin:8px 0 0">The router is pinged as well (found automatically). Use IP addresses, not names – a name would need DNS, which is checked separately. Changes are saved automatically.</p>
     </div>
     <div class="card">
       <h2>Status</h2>
@@ -325,6 +378,9 @@ canvas{width:100%;height:220px;display:block}
       </div>
     </div>
     <div id="mWakeNoMac" class="mut small hidden">This device has no MAC address – Wake-on-LAN is not possible.</div>
+    <h2 style="margin-top:8px">Open ports</h2>
+    <div class="row" style="margin-bottom:6px"><span class="mut small" id="mPortsInfo"></span><button class="b sec" id="mPortScan" type="button">Scan ports now</button></div>
+    <div class="tw" style="max-height:220px;overflow:auto"><table><thead><tr><th>Port</th><th>Service</th><th>Open since</th><th></th></tr></thead><tbody id="mPorts"></tbody></table></div>
     <h2 style="margin-top:8px">IP history</h2>
     <div class="tw" style="max-height:200px;overflow:auto"><table><thead><tr><th>IP</th><th>Since</th><th>Also used by</th></tr></thead><tbody id="mIps"></tbody></table></div>
     <h2 style="margin-top:8px">Statistics</h2>
@@ -421,12 +477,13 @@ function seg(el, items, cur, onChange) {
 }
 
 // --- simple canvas bar chart ---
-function barChart(cv, labels, values, {color=cssv("--acc"), fmt=v=>v, labelEvery=1}={}) {
+// minMax: smallest top of the axis (all-zero data would otherwise show "0" on every grid line)
+function barChart(cv, labels, values, {color=cssv("--acc"), fmt=v=>v, labelEvery=1, minMax=1e-9}={}) {
   const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
   cv.width = W*dpr; cv.height = H*dpr;
   const c = cv.getContext("2d"); c.scale(dpr,dpr); c.clearRect(0,0,W,H);
   const pl = 44, pb = 22, pt = 8, pr = 6, cw = W-pl-pr, ch = H-pb-pt;
-  const max = Math.max(1e-9, ...values), nice = niceMax(max);
+  const max = Math.max(minMax, ...values), nice = niceMax(max);
   const mutC = cssv("--mut"), lineC = cssv("--line");
   c.font = "11px system-ui"; c.fillStyle = mutC; c.strokeStyle = lineC; c.textAlign = "right";
   for (let i=0;i<=4;i++) { const y = pt + ch - ch*i/4; c.beginPath(); c.moveTo(pl,y); c.lineTo(W-pr,y); c.stroke(); c.fillText(fmt(nice*i/4), pl-6, y+4); }
@@ -479,7 +536,7 @@ function renderDevices() {
   state.devPage = pg.page;
   $("#devBody").innerHTML = pg.items.map(x => `<tr>
     <td><span class="dot ${x.online?"on":""}"></span>${x.online?"online":"offline"}</td>
-    <td><button class="link" onclick="openDevice(${x.id})">${esc(dname(x))}</button>${x.watch?'<span class="tag">watch</span>':""}${x.ping?'<span class="tag">ping</span>':""}${!x.approved?'<span class="tag unk">unknown</span>':""}${x.random_mac?'<span class="tag rnd" title="Locally administered (random/private) MAC address">random MAC</span>':""}${x.ping_down?'<span class="tag down">ping down</span>':""}${x.ip_conflict?'<span class="tag conf" title="Another device answered with the same IP in the same scan">IP conflict</span>':""}${x.wake_scheduled?'<span class="tag" title="Scheduled Wake-on-LAN">wake</span>':""}${x.alias && x.hostname ? `<div class="mut small">${esc(x.hostname)}</div>`:""}${x.note ? `<div class="mut small" title="${esc(x.note)}">${esc([...x.note].length>10?[...x.note].slice(0,10).join("")+"...":x.note)}</div>`:""}</td>
+    <td class="nm"><button class="link" onclick="openDevice(${x.id})">${esc(dname(x))}</button>${x.watch?'<span class="tag">watch</span>':""}${x.ping?'<span class="tag">ping</span>':""}${!x.approved?'<span class="tag unk">unknown</span>':""}${x.random_mac?'<span class="tag rnd" title="Locally administered (random/private) MAC address">random MAC</span>':""}${x.ping_down?'<span class="tag down">ping down</span>':""}${x.ip_conflict?'<span class="tag conf" title="Another device answered with the same IP in the same scan">IP conflict</span>':""}${x.wake_scheduled?'<span class="tag" title="Scheduled Wake-on-LAN">wake</span>':""}${netTag(x.net_caps)}${x.alias && x.hostname ? `<div class="mut small">${esc(x.hostname)}</div>`:""}${x.note ? `<div class="mut small" title="${esc(x.note)}">${esc([...x.note].length>10?[...x.note].slice(0,10).join("")+"...":x.note)}</div>`:""}</td>
     <td>${esc(x.ip)}</td><td class="mut">${esc(x.mac||"–")}</td><td class="mut">${esc(x.vendor||"–")}</td><td class="mut">${esc(x.network||"–")}</td>
     <td class="num">${dur(x.connected_secs)}</td>
     <td class="mut small">${x.online ? "since " + fdt(x.online_since) + " (" + dur((Date.now()-new Date(x.online_since))/1000) + ")" : ago(x.last_seen)}</td>
@@ -487,6 +544,24 @@ function renderDevices() {
     || `<tr><td colspan="9" class="mut">No devices</td></tr>`;
 }
 
+// badge for what a device announces itself as via LLDP / CDP
+function netTag(caps) {
+  const c = (caps || []).find(k => ["switch", "access point", "router", "phone"].includes(k));
+  return c ? `<span class="tag" title="Announced via LLDP / CDP: ${esc((caps || []).join(", "))}">${esc(c)}</span>` : "";
+}
+async function loadNeighbors() {
+  const r = await api("/api/neighbors");
+  $("#nbStatus").innerHTML = r.listening
+    ? `<span class="dot on"></span>Listening for announcements; a device is active while heard within ${r.timeout} s.` + (r.neighbors.length ? "" : " Nothing received yet – with only unmanaged switches this list stays empty.")
+    : `<span class="dot"></span>Listener ${esc(r.status)}`;
+  $("#nbBody").innerHTML = r.neighbors.map(n => `<tr>
+    <td>${n.device_id ? `<button class="link" onclick="openDevice(${n.device_id})">${esc(n.name || n.chassis_id)}</button>` : esc(n.name || n.chassis_id)}${n.description ? `<div class="mut small" style="white-space:normal">${esc(n.description)}</div>` : ""}</td>
+    <td>${esc(n.capabilities.join(", ") || "–")}</td><td>${esc(n.ip || "–")}</td><td class="mut">${esc(n.mac)}</td>
+    <td>${esc(n.port_id || "–")}${n.port_desc ? `<div class="mut small">${esc(n.port_desc)}</div>` : ""}${n.interface ? `<div class="mut small">via ${esc(n.interface)}</div>` : ""}</td>
+    <td class="mut">${esc(n.protocol)}</td>
+    <td class="mut small"><span class="dot ${n.active ? "on" : ""}"></span>${ago(n.last_seen)}</td></tr>`).join("")
+    || `<tr><td colspan="7" class="mut">No network device has announced itself.</td></tr>`;
+}
 async function loadNetworks() {
   const nets = await api("/api/networks");
   const sel = $("#netFilter"), cur = sel.value;
@@ -517,7 +592,7 @@ async function loadSettings() {
   state.settings = s;
   for (const k in s) { const i = $("#setForm").elements[k]; if (i) i.value = s[k]; }
   fillUiForm(ui);
-  loadHealth(); loadBackupSettings().catch(e => $("#bkHint").textContent = e.message);
+  loadHealth(); loadInternetSettings().catch(e => toast(e.message, true)); loadBackupSettings().catch(e => $("#bkHint").textContent = e.message);
   loadAutoBackups().catch(e => $("#autoBackups").textContent = e.message);
 }
 function fillUiForm(u) {
@@ -652,6 +727,8 @@ async function openDevice(id) {
   $("#mCsv").href = `/api/devices/${id}/export.csv`;
   $("#mSess").innerHTML = `<tr><td colspan="3" class="mut">Loading…</td></tr>`;
   $("#mIps").innerHTML = `<tr><td colspan="3" class="mut">Loading…</td></tr>`;
+  $("#mPorts").innerHTML = `<tr><td colspan="4" class="mut">Loading…</td></tr>`; $("#mPortsInfo").textContent = "";
+  loadPorts().catch(e => $("#mPorts").innerHTML = `<tr><td colspan="4">${esc(e.message)}</td></tr>`);
   $("#mWakeBox").classList.toggle("hidden", !d.mac); $("#mWakeNoMac").classList.toggle("hidden", !!d.mac);
   if (!$("#mWakeAt").value) { const t = new Date(Date.now() + 86400000); $("#mWakeAt").value = `${fdate(t)} 07:00`; }
   if (d.mac) { $("#mWakeList").innerHTML = `<tr><td colspan="5" class="mut">Loading…</td></tr>`; loadWakes().catch(e => $("#mWakeList").innerHTML = `<tr><td colspan="5">${esc(e.message)}</td></tr>`); }
@@ -726,6 +803,83 @@ async function addWake() {
   catch(e) { return alert(e.message); }
   try { await api(`/api/devices/${state.devId}/wake-schedules`, {method:"POST", body}); toast("Wake schedule added"); loadWakes(); loadDevices(); }
   catch(e) { alert("Could not add: " + e.message); }
+}
+// link to the web interface of a port, null when it is no web port
+function portLink(ip, p) {
+  const s = (p.service || "").toLowerCase();
+  const https = [443, 8443, 5001, 9443].includes(p.port) || /https|ssl/.test(s);
+  const web = https || [80, 81, 8000, 8008, 8080, 8081, 8088, 8123, 8888, 3000, 5000, 9000].includes(p.port) || /^http/.test(s);
+  if (!web || p.proto !== "tcp") return null;
+  const def = (https && p.port === 443) || (!https && p.port === 80);
+  return `${https ? "https" : "http"}://${ip}${def ? "" : ":" + p.port}/`;
+}
+async function loadPorts() {
+  const id = state.devId;
+  const r = await api(`/api/devices/${id}/ports`);
+  if (id !== state.devId) return;
+  const d = state.devices.find(x => x.id === id) || {};
+  $("#mPortsInfo").textContent = (r.scanned_at ? `Last scan ${fdt(r.scanned_at)} (top ${r.top_ports} TCP ports)` : "Not scanned yet")
+    + (r.interval_hours ? ` · automatically every ${r.interval_hours} h while online` : " · automatic scan is off (Settings)");
+  $("#mPorts").innerHTML = r.ports.map(p => { const l = d.ip && portLink(d.ip, p);
+    return `<tr><td>${p.port}/${esc(p.proto)}${p.risky ? ' <span class="tag down" title="Unencrypted remote access / typical IoT backdoor">insecure</span>' : ""}</td><td class="mut">${esc(p.service || "–")}</td><td class="mut">${fdt(p.first_seen)}</td><td>${l ? `<a href="${esc(l)}" target="_blank" rel="noopener">open</a>` : ""}</td></tr>`; }).join("")
+    || `<tr><td colspan="4" class="mut">${r.scanned_at ? "No open port found" : "–"}</td></tr>`;
+}
+async function scanPortsNow() {
+  const id = state.devId, b = $("#mPortScan");
+  b.disabled = true; b.textContent = "Scanning…";
+  try { await api(`/api/devices/${id}/portscan`, {method:"POST"}); if (id === state.devId) await loadPorts(); toast("Port scan finished"); }
+  catch(e) { toast(e.message, true); }
+  b.disabled = false; b.textContent = "Scan ports now";
+}
+const fms = v => v == null ? "–" : v.toFixed(v < 10 ? 1 : 0) + " ms";
+const pctTxt = v => v == null ? "–" : (v >= 99.995 ? "100" : v.toFixed(2)) + " %";
+state.inHours = 24;
+// "1.1.1.1, 8.8.8.8" -> ["1.1.1.1", "8.8.8.8"] (the server validates the addresses)
+const splitTargets = t => String(t || "").split(/[\s,;]+/).filter(Boolean);
+async function loadInternetSettings() {
+  const c = await api("/api/internet-settings");
+  state.inet = c;
+  $("#inetOn").checked = c.enabled;
+  for (const [id, v] of [["#inetInterval", c.interval], ["#inetTargets", c.targets.join(", ")], ["#inetDns", c.dns_name]])
+    if (document.activeElement !== $(id)) $(id).value = v;
+  for (const id of ["#inetInterval", "#inetTargets", "#inetDns"]) $(id).disabled = !c.enabled;
+  $("#inetDefTxt").textContent = `Defaults: every ${c.defaults.interval} s, ${c.defaults.targets.join(", ")}, ${c.defaults.dns_name}`;
+}
+async function saveInternet(body, what) {
+  try { await api("/api/internet-settings", {method:"PUT", body}); toast(what + " saved"); }
+  catch(e) { toast(e.message, true); }
+  loadInternetSettings().catch(() => {});
+}
+async function loadInternet() {
+  const r = await api(`/api/internet?hours=${state.inHours}`);
+  $("#inOff").classList.toggle("hidden", r.enabled); $("#inOn").classList.toggle("hidden", !r.enabled);
+  if (!r.enabled) return;
+  const open = r.outages.find(o => !o.end && o.kind === "internet"), dnsOpen = r.outages.find(o => !o.end && o.kind === "dns");
+  const status = !r.last ? ["–", "No check yet", ""] : open ? ["Down", "Internet", "color:var(--warn)"] : dnsOpen ? ["DNS", "DNS not working", "color:var(--warn)"] : ["OK", "Internet", "color:var(--ok)"];
+  const u = k => r.uptime[k];
+  $("#inTiles").innerHTML = [
+    `<div class="tile"><div class="v" style="${status[2]}">${status[0]}</div><div class="l">${status[1]}${open ? " since " + fdt(open.start) : ""}</div></div>`,
+    ...[["24h","Availability 24 h"],["7d","Availability 7 days"],["30d","Availability 30 days"]].map(([k, l]) => `<div class="tile"><div class="v">${pctTxt(u(k).percent)}</div><div class="l">${l}</div></div>`),
+    `<div class="tile"><div class="v">${r.outages.filter(o => o.kind === "internet" && Date.now() - new Date(o.start) < 30*86400000).length}</div><div class="l">Outages in 30 days</div></div>`,
+  ].join("");
+  seg($("#inHours"), [[24,"24 h"],[168,"7 days"],[720,"30 days"]], state.inHours, v => { state.inHours = v; loadInternet(); });
+  $("#inRange").textContent = state.inHours === 24 ? "24 h" : state.inHours === 168 ? "7 days" : "30 days";
+  const lab = t => { const d = new Date(t); return state.inHours === 24 ? p2(d.getHours()) + ":" + p2(d.getMinutes()) : fdm(d); };
+  const every = Math.max(1, Math.ceil(r.series.length / 8));
+  barChart($("#cInet"), r.series.map(x => lab(x.t)), r.series.map(x => x.ms ?? 0), {color:"#3b82f6", fmt:v => v.toFixed(0) + " ms", labelEvery: every});
+  barChart($("#cLoss"), r.series.map(x => lab(x.t)), r.series.map(x => x.loss ?? 0), {color:"#f85149", fmt:v => v.toFixed(0) + " %", labelEvery: every, minMax: 4});
+  $("#inLegend").textContent = `fastest of ${r.targets.join(" / ")}, average per ${Math.round(r.bucket_secs / 60)} min`;
+  const L = r.last || {}, box = (t, v, sub="") => `<div><span class="mut small">${t}</span><b>${v}</b><span class="mut small">${sub}</span></div>`;
+  $("#inLast").innerHTML = [
+    box("Router", fms(L.gateway_ms), r.gateway ? esc(r.gateway.ip) : ""),
+    ...(L.targets || r.targets.map(ip => ({ip, ms:null}))).map(t => box(esc(t.ip), fms(t.ms), "ping")),
+    box("DNS", fms(L.dns_ms), esc(r.dns_name)),
+  ].join("");
+  $("#inGw").innerHTML = (L.ts ? `Checked ${fdt(L.ts)} · every ${r.interval} s. ` : "") +
+    (r.gateway ? `Router ${esc(r.gateway.ip)}, MAC ${esc(r.gateway.mac)}${r.gateway.since ? " (since " + fdt(r.gateway.since) + ")" : ""} – a change of this MAC is logged as a security event.` : "");
+  $("#inHow").textContent = `An outage is recorded after ${r.outage_after} failed checks in a row. Cause "router does not respond" = problem in your network / router, "router responds" = problem of the internet provider.`;
+  $("#inOut").innerHTML = r.outages.map(o => `<tr><td>${o.kind === "dns" ? "DNS" : "Internet"}</td><td>${fdt(o.start)}</td><td>${o.end ? fdt(o.end) : '<b style="color:var(--warn)">ongoing</b>'}</td><td class="num">${dur(o.secs)}</td><td class="mut" style="white-space:normal">${esc(o.cause)}</td></tr>`).join("")
+    || `<tr><td colspan="5" class="mut">No outage recorded</td></tr>`;
 }
 async function loadIps() {
   const id = state.devId;
@@ -825,7 +979,7 @@ async function restoreFile(file) {
   catch(e) { msg($("#restoreMsg"), "Restore failed: " + e.message); }
 }
 
-const LOGKINDS = [["","All"],["NEW","New"],["ONLINE","Online"],["OFFLINE","Offline"],["PING_DOWN","Ping down"],["PING_UP","Ping up"],["IP_CHANGE","IP change"],["WAKE","Wake"],["SYSTEM","System"]];
+const LOGKINDS = [["","All"],["NEW","New"],["ONLINE","Online"],["OFFLINE","Offline"],["PING_DOWN","Ping down"],["PING_UP","Ping up"],["IP_CHANGE","IP change"],["WAKE","Wake"],["NEIGHBOR","Network device"],["INTERNET","Internet"],["PORT","Port"],["SECURITY","Security"],["SYSTEM","System"]];
 state.logKind = "";
 async function loadLog() {
   // all devices (not only the current network filter) to link log entries; refreshed at most once a minute
@@ -859,11 +1013,20 @@ function showTab(t) {
   document.querySelectorAll("section[data-page]").forEach(s=>s.classList.toggle("hidden", s.dataset.page!==t));
   refresh();
 }
-async function refresh() {
+// one refresh at a time: a slow request (big list, long period) must not pile up behind the 30 s timer
+// (a call during a running refresh – e.g. a tab switch – runs once more right after it)
+let refreshing = null, refreshAgain = false;
+function refresh() {
+  if (refreshing) { refreshAgain = true; return refreshing; }
+  refreshing = doRefresh().finally(() => { refreshing = null; if (refreshAgain) { refreshAgain = false; refresh(); } });
+  return refreshing;
+}
+async function doRefresh() {
   try {
     if (state.tab==="overview") await loadOverview();
     if (state.tab==="devices") await loadDevices();
-    if (state.tab==="networks") await loadNetworks();
+    if (state.tab==="internet") await loadInternet();
+    if (state.tab==="networks") { await loadNetworks(); loadNeighbors().catch(e => $("#nbStatus").textContent = e.message); }
     if (state.tab==="settings") await loadSettings();
     if (state.tab==="log") await loadLog();
   } catch(e) { console.error(e); }
@@ -904,7 +1067,7 @@ $("#setForm").onsubmit = e => e.preventDefault();
 $("#setForm").onchange = async e => {
   const f = $("#setForm").elements, el = e.target;
   if (!el.checkValidity()) { toast(`${el.closest("label").firstChild.textContent.trim()}: allowed ${el.min}–${el.max}`, true); el.value = state.settings[el.name]; return; }
-  const body = {scan_interval:+f.scan_interval.value, offline_after_misses:+f.offline_after_misses.value, retention_days:+f.retention_days.value, ping_interval:+f.ping_interval.value, ping_fail_threshold:+f.ping_fail_threshold.value, cleanup_unknown_days:+f.cleanup_unknown_days.value};
+  const body = {scan_interval:+f.scan_interval.value, offline_after_misses:+f.offline_after_misses.value, retention_days:+f.retention_days.value, ping_interval:+f.ping_interval.value, ping_fail_threshold:+f.ping_fail_threshold.value, cleanup_unknown_days:+f.cleanup_unknown_days.value, lldp_timeout:+f.lldp_timeout.value, port_scan_hours:+f.port_scan_hours.value};
   try { await api("/api/settings", {method:"PUT", body}); state.settings = {...state.settings, ...body}; toast("Saved"); }
   catch (err) { toast(err.message, true); el.value = state.settings[el.name]; }
 };
@@ -931,6 +1094,12 @@ $("#deleteShown").onclick = async () => {
 seg($("#mWakeKind"), [["once","Once"],["weekly","Weekly"]], "once", v => { state.wakeKind = v; $("#mWakeOnce").classList.toggle("hidden", v!=="once"); $("#mWakeWeekly").classList.toggle("hidden", v!=="weekly"); });
 $("#mWakeDays").innerHTML = DAYS.map((d,i) => `<label class="chk small"><input type="checkbox" value="${i+1}" ${i<5?"checked":""}>${d}</label>`).join("");
 $("#mWakeAdd").onclick = addWake;
+$("#mPortScan").onclick = scanPortsNow;
+$("#inetOn").onchange = e => saveInternet({enabled: e.target.checked}, e.target.checked ? "Internet check on –" : "Internet check off –");
+$("#inetInterval").onchange = e => { const n = +e.target.value; if (!Number.isInteger(n) || n < 10 || n > 3600) { toast("The check interval must be 10–3600 s", true); e.target.value = state.inet ? state.inet.interval : 60; return; } saveInternet({interval: n}, "Interval"); };
+$("#inetTargets").onchange = e => saveInternet({targets: splitTargets(e.target.value)}, "Ping targets");
+$("#inetDns").onchange = e => saveInternet({dns_name: e.target.value.trim()}, "DNS name");
+$("#inetDefaults").onclick = () => { const d = state.inet && state.inet.defaults; if (d) saveInternet({interval: d.interval, targets: d.targets, dns_name: d.dns_name}, "Defaults"); };
 // picker buttons: open the native picker, write the value back in dd-mm-yyyy hh:mm / hh:mm (24 h)
 function openPicker(el) { try { el.showPicker(); } catch { el.focus(); el.click(); } }
 $("#mWakeAtBtn").onclick = () => {

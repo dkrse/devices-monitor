@@ -1520,7 +1520,7 @@ async fn device_csv_export_endpoint() {
 #[test]
 fn device_csv_handles_missing_values() {
     let st = json!({"device": {"ip": "10.0.0.1"}, "periods": {}, "sessions": {}, "days_30": {}, "by_hour": [], "by_weekday": [], "ping_30d": {}});
-    let csv = device_csv(&st, &[]);
+    let csv = device_csv(&st, &[], &DeviceCsvExtra::default());
     assert!(csv.contains(r#""device","name","10.0.0.1""#));
     assert!(csv.contains(r#""connected","day","0:00:00""#));
     assert!(!csv.contains("null"));
@@ -2010,26 +2010,63 @@ async fn scheduler_runs_due_wakes_once() {
     assert_eq!(n, 2, "the due one-time wake and the weekly one");
     let row = |id: i32| {
         let db = st.db.clone();
-        async move { sqlx::query_as::<_, (bool, Option<DateTime<Utc>>)>("SELECT enabled, last_run FROM wake_schedules WHERE id=$1").bind(id).fetch_one(&db).await.unwrap() }
+        async move { sqlx::query_as::<_, (bool, Option<DateTime<Utc>>)>("SELECT enabled, last_run FROM wake_schedules WHERE id=$1").bind(id).fetch_optional(&db).await.unwrap() }
     };
-    assert_eq!(row(due_once).await, (false, Some(now)), "one-time wake disabled after running");
-    assert_eq!(row(missed_once).await, (false, None), "missed one-time wake switched off without sending");
-    assert_eq!(row(future_once).await, (true, None));
-    assert_eq!(row(weekly).await, (true, Some(now)), "weekly stays enabled");
-    let ev = st.log.read(10, Some("WAKE"), None);
-    assert_eq!(ev.len(), 2);
-    assert!(ev.iter().all(|e| e["msg"].as_str().unwrap().contains("Scheduled wake") && e["msg"].as_str().unwrap().contains("Desktop")), "{ev:?}");
+    assert_eq!(row(due_once).await, None, "one-time wake removed after it ran");
+    assert_eq!(row(missed_once).await, None, "missed one-time wake removed without sending");
+    assert_eq!(row(future_once).await, Some((true, None)));
+    assert_eq!(row(weekly).await, Some((true, Some(now))), "weekly stays");
+    let msgs: Vec<String> = st.log.read(10, Some("WAKE"), None).iter().rev().map(|e| e["msg"].as_str().unwrap().to_string()).collect();
+    assert_eq!(msgs.len(), 4, "{msgs:?}");
+    assert_eq!(msgs.iter().filter(|m| m.starts_with("Scheduled wake") && m.contains("Desktop")).count(), 2, "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.starts_with("One-time wake schedule of Desktop") && m.ends_with("removed – it has run")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("removed – the date has passed without waking")), "{msgs:?}");
 
     // a second pass a few seconds later does nothing
     assert_eq!(run_due_wakes(&st, &(now + ChDuration::seconds(15)).with_timezone(&chrono::Local)).await.unwrap(), 0);
-    assert_eq!(st.log.read(10, Some("WAKE"), None).len(), 2);
+    assert_eq!(st.log.read(10, Some("WAKE"), None).len(), 4);
 
-    // failure (MAC removed) is logged, not retried
+    // failure (MAC removed) is logged and the one-time schedule is removed, not retried
     let w2 = ins(Some(now + ChDuration::seconds(30)), None, 0).await;
     sqlx::query("UPDATE devices SET mac=NULL WHERE id=$1").bind(a).execute(&st.db).await.unwrap();
     assert_eq!(run_due_wakes(&st, &(now + ChDuration::seconds(40)).with_timezone(&chrono::Local)).await.unwrap(), 1);
-    assert!(st.log.read(1, Some("WAKE"), None)[0]["msg"].as_str().unwrap().contains("failed"));
-    assert_eq!(row(w2).await.0, false);
+    let last: Vec<String> = st.log.read(2, Some("WAKE"), None).iter().map(|e| e["msg"].as_str().unwrap().to_string()).collect();
+    assert!(last[1].contains("failed") && last[0].contains("removed"), "{last:?}");
+    assert_eq!(row(w2).await, None);
+}
+
+#[tokio::test]
+async fn past_one_time_wakes_are_hidden_and_removed() {
+    setup!(_g, st);
+    scan_at(&st, &[host("192.168.1.160", Some("AA:BB:CC:DD:EE:60"))], Utc::now()).await;
+    let a = dev_id_by_mac(&st, "AA:BB:CC:DD:EE:60").await;
+    sqlx::query("UPDATE devices SET alias='Server' WHERE id=$1").bind(a).execute(&st.db).await.unwrap();
+    let ins = |sql: &'static str| {
+        let db = st.db.clone();
+        async move { sqlx::query_scalar::<_, i32>(sql).bind(a).fetch_one(&db).await.unwrap() }
+    };
+    // switched off, date passed 1 min ago
+    let off = ins("INSERT INTO wake_schedules(device_id, once_at, enabled) VALUES($1, now() - interval '1 minute', FALSE) RETURNING id").await;
+    // already ran (e.g. from a 0.14 database where they were only switched off)
+    let ran = ins("INSERT INTO wake_schedules(device_id, once_at, enabled, last_run) VALUES($1, now() - interval '2 days', FALSE, now() - interval '2 days') RETURNING id").await;
+    // still due within the allowed delay -> shown, runs
+    let due = ins("INSERT INTO wake_schedules(device_id, once_at, created_at) VALUES($1, now() - interval '2 minutes', now() - interval '1 day') RETURNING id").await;
+    let future = ins("INSERT INTO wake_schedules(device_id, once_at) VALUES($1, now() + interval '1 day') RETURNING id").await;
+    let weekly = ins("INSERT INTO wake_schedules(device_id, time_of_day, days, enabled) VALUES($1, '03:00', 1, FALSE) RETURNING id").await;
+
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (_, list, _) = call(&app, "GET", &format!("/api/devices/{a}/wake-schedules"), Some(&c), None).await;
+    let shown: Vec<i64> = list.as_array().unwrap().iter().map(|w| w["id"].as_i64().unwrap()).collect();
+    assert_eq!(shown, vec![due as i64, future as i64, weekly as i64], "past one-time schedules are not shown");
+
+    run_due_wakes(&st, &Utc::now().with_timezone(&chrono::Local)).await.unwrap();
+    let left: Vec<i32> = sqlx::query_scalar("SELECT id FROM wake_schedules ORDER BY id").fetch_all(&st.db).await.unwrap();
+    assert_eq!(left, vec![future, weekly], "past and executed one-time schedules are deleted, a disabled weekly one stays");
+    let msgs: Vec<String> = st.log.read(20, Some("WAKE"), None).iter().map(|e| e["msg"].as_str().unwrap().to_string()).collect();
+    assert!(msgs.iter().any(|m| m.starts_with("One-time wake schedule of Server") && m.ends_with("removed – the date has passed, it was switched off")), "{msgs:?}");
+    assert_eq!(msgs.iter().filter(|m| m.ends_with("removed – it has run")).count(), 2, "the old executed one and the one that just ran: {msgs:?}");
+    let _ = (off, ran);
 }
 
 #[tokio::test]
@@ -2670,4 +2707,659 @@ async fn re_enabling_a_weekly_wake_does_not_fire_a_missed_run() {
     call(&app, "PUT", &format!("/api/wake-schedules/{wid}"), Some(&c), Some(json!({"enabled": true}))).await;
     let after: DateTime<Utc> = sqlx::query_scalar("SELECT created_at FROM wake_schedules WHERE id=$1").bind(wid).fetch_one(&st.db).await.unwrap();
     assert_eq!(before, after);
+}
+
+// ======================= v0.16: LLDP / CDP network devices =======================
+
+fn lldp_tlv(t: u8, v: &[u8]) -> Vec<u8> {
+    let h = ((t as u16) << 9) | v.len() as u16;
+    let mut o = h.to_be_bytes().to_vec();
+    o.extend_from_slice(v);
+    o
+}
+
+/// LLDP frame of a switch: chassis MAC, port gi0/3, TTL 120, name, description, caps bridge+router (bridge enabled), mgmt IPv4
+fn lldp_frame(vlan: bool) -> Vec<u8> {
+    let mut f = vec![0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e, 0x50, 0xC7, 0xBF, 0x11, 0x22, 0x33];
+    if vlan {
+        f.extend_from_slice(&[0x81, 0x00, 0x00, 0x0a]);
+    }
+    f.extend_from_slice(&[0x88, 0xcc]);
+    f.extend(lldp_tlv(1, &[4, 0x50, 0xC7, 0xBF, 0x11, 0x22, 0x30]));
+    f.extend(lldp_tlv(2, &[5, b'g', b'i', b'0', b'/', b'3']));
+    f.extend(lldp_tlv(3, &[0, 120]));
+    f.extend(lldp_tlv(4, b"Uplink to server"));
+    f.extend(lldp_tlv(5, b"SW-Office"));
+    f.extend(lldp_tlv(6, b"JetStream 8-Port Gigabit\nv2.0"));
+    f.extend(lldp_tlv(7, &[0x00, 0x14, 0x00, 0x04]));
+    f.extend(lldp_tlv(8, &[5, 1, 192, 168, 1, 2, 2, 0, 0, 0, 1, 0]));
+    f.extend(lldp_tlv(0, &[]));
+    f
+}
+
+fn cdp_frame() -> Vec<u8> {
+    let tlv = |t: u16, v: &[u8]| { let mut o = t.to_be_bytes().to_vec(); o.extend(((v.len() + 4) as u16).to_be_bytes()); o.extend_from_slice(v); o };
+    let mut body = vec![0x02, 180, 0x00, 0x00];
+    body.extend(tlv(0x0001, b"core-sw.example"));
+    // addresses: 1 entry, NLPID IPv4 (0xcc), 10.0.0.5
+    body.extend(tlv(0x0002, &[0, 0, 0, 1, 1, 1, 0xcc, 0, 4, 10, 0, 0, 5]));
+    body.extend(tlv(0x0003, b"GigabitEthernet1/0/24"));
+    body.extend(tlv(0x0004, &[0, 0, 0, 0x29]));
+    body.extend(tlv(0x0005, b"Cisco IOS Software, C2960X\nmore lines"));
+    body.extend(tlv(0x0006, b"cisco WS-C2960X-24TS-L"));
+    let mut f = vec![0x01, 0x00, 0x0c, 0xcc, 0xcc, 0xcc, 0x00, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E];
+    f.extend(((body.len() + 8) as u16).to_be_bytes());
+    f.extend_from_slice(&[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x0c, 0x20, 0x00]);
+    f.extend(body);
+    f
+}
+
+#[test]
+fn lldp_frame_is_parsed() {
+    for vlan in [false, true] {
+        let n = parse_lldp(&lldp_frame(vlan)).expect("parsed");
+        assert_eq!(n.protocol, "LLDP");
+        assert_eq!(n.chassis_id, "50:C7:BF:11:22:30");
+        assert_eq!(n.src_mac, "50:C7:BF:11:22:33");
+        assert_eq!(n.port_id.as_deref(), Some("gi0/3"));
+        assert_eq!(n.port_desc.as_deref(), Some("Uplink to server"));
+        assert_eq!(n.name.as_deref(), Some("SW-Office"));
+        assert_eq!(n.description.as_deref(), Some("JetStream 8-Port Gigabitv2.0"), "control characters removed");
+        assert_eq!(n.capabilities, vec!["switch"], "enabled capabilities win over system capabilities");
+        assert_eq!(n.mgmt_ip.as_deref(), Some("192.168.1.2"));
+        assert_eq!(n.ttl, 120);
+    }
+}
+
+#[test]
+fn lldp_garbage_is_ignored() {
+    let f = lldp_frame(false);
+    assert!(parse_lldp(&f[..20]).is_none(), "truncated");
+    assert!(parse_lldp(&f[..10]).is_none(), "shorter than a header");
+    let mut ip = f.clone();
+    ip[12] = 0x08;
+    ip[13] = 0x00;
+    assert!(parse_lldp(&ip).is_none(), "IPv4 frame");
+    // no chassis TLV
+    let mut nochassis = f[..14].to_vec();
+    nochassis.extend(lldp_tlv(5, b"x"));
+    nochassis.extend(lldp_tlv(0, &[]));
+    assert!(parse_lldp(&nochassis).is_none());
+    // TLV longer than the frame
+    let mut bad = f[..14].to_vec();
+    bad.extend_from_slice(&[0x02, 0x50, 4]);
+    assert!(parse_lldp(&bad).is_none());
+    assert!(parse_cdp(&f).is_none(), "LLDP is not CDP");
+    // system capabilities only (nothing enabled): AP + router
+    let mut caps = f[..14].to_vec();
+    caps.extend(lldp_tlv(1, &[7, b'a', b'p', b'1']));
+    caps.extend(lldp_tlv(7, &[0x00, 0x18, 0x00, 0x00]));
+    let n = parse_lldp(&caps).unwrap();
+    assert_eq!((n.chassis_id.as_str(), n.capabilities.clone()), ("ap1", vec!["access point".to_string(), "router".to_string()]));
+}
+
+#[test]
+fn cdp_frame_is_parsed() {
+    let n = parse_cdp(&cdp_frame()).expect("parsed");
+    assert_eq!(n.protocol, "CDP");
+    assert_eq!(n.chassis_id, "core-sw.example");
+    assert_eq!(n.name.as_deref(), Some("core-sw.example"));
+    assert_eq!(n.src_mac, "00:1A:2B:3C:4D:5E");
+    assert_eq!(n.mgmt_ip.as_deref(), Some("10.0.0.5"));
+    assert_eq!(n.port_id.as_deref(), Some("GigabitEthernet1/0/24"));
+    assert_eq!(n.capabilities, vec!["router", "switch"]);
+    assert_eq!(n.description.as_deref(), Some("cisco WS-C2960X-24TS-L – Cisco IOS Software, C2960X"));
+    assert_eq!(n.ttl, 180);
+    let mut f = cdp_frame();
+    f[20] = 0x20;
+    f[21] = 0x04;
+    assert!(parse_cdp(&f).is_none(), "other SNAP protocol (e.g. VTP)");
+    assert!(parse_cdp(&cdp_frame()[..24]).is_none());
+    assert!(parse_lldp(&cdp_frame()).is_none());
+}
+
+#[tokio::test]
+async fn neighbors_are_stored_listed_and_linked_to_devices() {
+    setup!(_g, st);
+    let n = parse_lldp(&lldp_frame(false)).unwrap();
+    let now = Utc::now();
+    assert!(store_neighbor(&st.db, &st.log, &n, "eno1", now).await.unwrap(), "first time");
+    assert!(!store_neighbor(&st.db, &st.log, &n, "eno1", now + ChDuration::seconds(30)).await.unwrap());
+    let ev = st.log.read(10, Some("NEIGHBOR"), None);
+    assert_eq!(ev.len(), 1, "logged once");
+    let m = ev[0]["msg"].as_str().unwrap();
+    assert!(m.contains("via LLDP: SW-Office (switch, IP 192.168.1.2, MAC 50:C7:BF:11:22:33)") && m.contains("its port gi0/3"), "{m}");
+    // an old, expired CDP neighbor
+    let c = parse_cdp(&cdp_frame()).unwrap();
+    store_neighbor(&st.db, &st.log, &c, "eno1", now - ChDuration::hours(2)).await.unwrap();
+
+    // the switch's management IP is also found by the scan
+    scan_at(&st, &[host("192.168.1.2", Some("50:C7:BF:11:22:33")), host("192.168.1.3", Some("AA:00:00:00:04:00"))], now).await;
+    let sw = dev_id_by_mac(&st, "50:C7:BF:11:22:33").await;
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, r, _) = call(&app, "GET", "/api/neighbors", Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["listening"], false, "no listener in tests");
+    assert_eq!(r["status"], "not started");
+    let list = r["neighbors"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!((list[0]["name"].as_str(), list[0]["active"].as_bool(), list[0]["device_id"].as_i64()), (Some("SW-Office"), Some(true), Some(sw as i64)));
+    assert_eq!(list[0]["interface"], "eno1");
+    assert_eq!((list[1]["protocol"].as_str(), list[1]["active"].as_bool()), (Some("CDP"), Some(false)), "expired after its TTL");
+    assert!(list[1]["device_id"].is_null());
+    let (_, d, _) = call(&app, "GET", "/api/devices?period=all", Some(&c), None).await;
+    let caps = |id: i32| d["devices"].as_array().unwrap().iter().find(|x| x["id"] == id).unwrap()["net_caps"].clone();
+    assert_eq!(caps(sw), json!(["switch"]));
+    assert_eq!(caps(dev_id_by_mac(&st, "AA:00:00:00:04:00").await), json!([]));
+    let (s, _, _) = call(&app, "GET", "/api/neighbors", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn lldp_timeout_setting() {
+    setup!(_g, st);
+    let now = Utc::now();
+    store_neighbor(&st.db, &st.log, &parse_lldp(&lldp_frame(false)).unwrap(), "eno1", now - ChDuration::seconds(90)).await.unwrap();
+    store_neighbor(&st.db, &st.log, &parse_cdp(&cdp_frame()).unwrap(), "eno1", now - ChDuration::minutes(30)).await.unwrap();
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (_, s0, _) = call(&app, "GET", "/api/settings", Some(&c), None).await;
+    assert_eq!(s0["lldp_timeout"], 120, "default");
+    let active = |r: &Value| r["neighbors"].as_array().unwrap().iter().filter(|n| n["active"] == true).count();
+    let (_, r, _) = call(&app, "GET", "/api/neighbors", Some(&c), None).await;
+    assert_eq!((active(&r), r["timeout"].as_i64()), (1, Some(120)), "heard 90 s ago = active, 30 min ago = not");
+
+    let base = json!({"scan_interval": 60, "offline_after_misses": 3, "retention_days": 365});
+    for (v, ok) in [(-1, false), (0, true), (29, false), (30, true), (86400, true), (86401, false)] {
+        let mut b = base.clone();
+        b["lldp_timeout"] = json!(v);
+        let (s, _, _) = call(&app, "PUT", "/api/settings", Some(&c), Some(b)).await;
+        assert_eq!(s == StatusCode::OK, ok, "value {v}");
+    }
+    let mut b = base.clone();
+    b["lldp_timeout"] = json!(3600);
+    call(&app, "PUT", "/api/settings", Some(&c), Some(b)).await;
+    let (_, r, _) = call(&app, "GET", "/api/neighbors", Some(&c), None).await;
+    assert_eq!(active(&r), 2, "longer timeout: both active");
+    // a client without the field keeps the value
+    call(&app, "PUT", "/api/settings", Some(&c), Some(base.clone())).await;
+    let (_, s1, _) = call(&app, "GET", "/api/settings", Some(&c), None).await;
+    assert_eq!(s1["lldp_timeout"], 3600);
+    // 0 = not listening
+    let mut b = base;
+    b["lldp_timeout"] = json!(0);
+    call(&app, "PUT", "/api/settings", Some(&c), Some(b)).await;
+    let (_, r, _) = call(&app, "GET", "/api/neighbors", Some(&c), None).await;
+    assert_eq!((r["listening"].as_bool(), r["status"].as_str()), (Some(false), Some("switched off in Settings")));
+    // part of the backup
+    let (_, bk, _) = call(&app, "GET", "/api/backup", Some(&c), None).await;
+    assert_eq!(bk["settings"]["lldp_timeout"], 0);
+}
+
+// ======================= v0.17: internet monitoring, open ports, router MAC =======================
+
+#[test]
+fn default_gateway_from_proc_route() {
+    let route = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+                 eno1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n\
+                 eno1\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+    assert_eq!(parse_default_gateway(route).as_deref(), Some("192.168.1.1"));
+    assert_eq!(parse_default_gateway("Iface\tDestination\tGateway\tFlags\neno1\t0001A8C0\t00000000\t0001\n"), None, "no default route");
+    assert_eq!(parse_default_gateway("Iface\tDestination\tGateway\tFlags\nwg0\t00000000\t00000000\t0001\n"), None, "default route without gateway");
+    assert_eq!(parse_default_gateway(""), None);
+}
+
+fn targets(a: Option<f64>, b: Option<f64>) -> Vec<(String, Option<f64>)> {
+    vec![("1.1.1.1".into(), a), ("8.8.8.8".into(), b)]
+}
+
+fn ok_check() -> InetCheck {
+    InetCheck { gateway_ms: Some(0.8), targets: targets(Some(9.5), Some(11.0)), dns_ms: Some(4.0) }
+}
+
+#[tokio::test]
+async fn internet_outage_needs_two_failures_and_is_closed() {
+    setup!(_g, st);
+    let t0 = Utc::now() - ChDuration::minutes(30);
+    let at = |m: i64| t0 + ChDuration::minutes(m);
+    let isp_down = InetCheck { targets: targets(None, None), dns_ms: None, ..ok_check() };
+    record_internet(&st.db, &st.log, &ok_check(), at(0)).await.unwrap();
+    record_internet(&st.db, &st.log, &isp_down, at(1)).await.unwrap();
+    record_internet(&st.db, &st.log, &ok_check(), at(2)).await.unwrap();
+    assert!(st.log.read(10, Some("INTERNET"), None).is_empty(), "a single failed check is not an outage");
+    // one answer of two targets is enough
+    record_internet(&st.db, &st.log, &InetCheck { targets: targets(None, Some(12.0)), ..ok_check() }, at(3)).await.unwrap();
+    record_internet(&st.db, &st.log, &InetCheck { targets: targets(Some(9.0), None), ..ok_check() }, at(4)).await.unwrap();
+    assert!(st.log.read(10, Some("INTERNET"), None).is_empty());
+
+    for m in 5..=8 {
+        record_internet(&st.db, &st.log, &isp_down, at(m)).await.unwrap();
+    }
+    let ev = st.log.read(10, Some("INTERNET"), None);
+    assert_eq!(ev.len(), 1, "opened once: {ev:?}");
+    assert!(ev[0]["msg"].as_str().unwrap().starts_with("Internet down since") && ev[0]["msg"].as_str().unwrap().contains("internet provider"));
+    let start: DateTime<Utc> = sqlx::query_scalar("SELECT start_ts FROM internet_outages WHERE end_ts IS NULL").fetch_one(&st.db).await.unwrap();
+    assert_eq!(start.timestamp(), at(5).timestamp(), "the outage starts at the first failed check");
+    record_internet(&st.db, &st.log, &ok_check(), at(10)).await.unwrap();
+    let ev = st.log.read(1, Some("INTERNET"), None);
+    assert!(ev[0]["msg"].as_str().unwrap().starts_with("Internet is back after 5 min 0 s"), "{ev:?}");
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM internet_outages WHERE end_ts IS NULL").fetch_one(&st.db).await.unwrap();
+    assert_eq!(open, 0);
+
+    // router down -> cause = router
+    let lan_down = InetCheck::default();
+    record_internet(&st.db, &st.log, &lan_down, at(11)).await.unwrap();
+    record_internet(&st.db, &st.log, &lan_down, at(12)).await.unwrap();
+    let cause: String = sqlx::query_scalar("SELECT cause FROM internet_outages WHERE end_ts IS NULL").fetch_one(&st.db).await.unwrap();
+    assert_eq!(cause, "the router does not respond");
+    record_internet(&st.db, &st.log, &ok_check(), at(13)).await.unwrap();
+
+    // DNS only
+    let no_dns = InetCheck { dns_ms: None, ..ok_check() };
+    record_internet(&st.db, &st.log, &no_dns, at(14)).await.unwrap();
+    record_internet(&st.db, &st.log, &no_dns, at(15)).await.unwrap();
+    let (kind, cause): (String, String) = sqlx::query_as("SELECT kind, cause FROM internet_outages WHERE end_ts IS NULL").fetch_one(&st.db).await.unwrap();
+    assert_eq!((kind.as_str(), cause.contains("DNS")), ("dns", true));
+    record_internet(&st.db, &st.log, &ok_check(), at(16)).await.unwrap();
+    assert!(st.log.read(1, Some("INTERNET"), None)[0]["msg"].as_str().unwrap().starts_with("DNS works again"));
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM internet_outages").fetch_one(&st.db).await.unwrap();
+    assert_eq!(n, 3);
+}
+
+#[tokio::test]
+async fn internet_api() {
+    setup!(_g, st);
+    let now = Utc::now();
+    for i in 0..60 {
+        let c = if i % 10 == 0 { InetCheck { targets: targets(None, None), ..ok_check() } } else { ok_check() };
+        record_internet(&st.db, &st.log, &c, now - ChDuration::minutes(60 - i)).await.unwrap();
+    }
+    sqlx::query("INSERT INTO settings(key,value) VALUES('gateway_ip','192.168.1.1'),('gateway_mac','50:C7:BF:00:00:01')").execute(&st.db).await.unwrap();
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, r, _) = call(&app, "GET", "/api/internet", Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!((r["enabled"].as_bool(), r["interval"].as_i64()), (Some(true), Some(60)));
+    assert_eq!(r["uptime"]["24h"]["checks"], 60);
+    assert!((r["uptime"]["24h"]["percent"].as_f64().unwrap() - 90.0).abs() < 0.01);
+    assert_eq!(r["last"]["internet_ok"], true);
+    assert_eq!(r["gateway"]["mac"], "50:C7:BF:00:00:01");
+    assert_eq!(r["outages"], json!([]), "single failures are no outages");
+    assert_eq!(r["down"], false);
+    let series = r["series"].as_array().unwrap();
+    assert!(series.len() >= 6 && series.len() <= 145, "{}", series.len());
+    assert_eq!(r["bucket_secs"], 600);
+    let (_, r, _) = call(&app, "GET", "/api/internet?hours=720", Some(&c), None).await;
+    assert_eq!(r["bucket_secs"], 18000);
+    // switched off
+    call(&app, "PUT", "/api/internet-settings", Some(&c), Some(json!({"enabled": false}))).await;
+    let (_, r, _) = call(&app, "GET", "/api/internet", Some(&c), None).await;
+    assert_eq!(r["enabled"], false);
+    let (s, _, _) = call(&app, "GET", "/api/internet", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn internet_and_port_scan_settings() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (_, s0, _) = call(&app, "GET", "/api/settings", Some(&c), None).await;
+    assert_eq!(s0["port_scan_hours"].as_i64(), Some(24), "default");
+    let base = json!({"scan_interval": 60, "offline_after_misses": 3, "retention_days": 365});
+    for (k, v, ok) in [                       ("port_scan_hours", 0, true), ("port_scan_hours", 1, true), ("port_scan_hours", 720, true), ("port_scan_hours", 721, false), ("port_scan_hours", -1, false)] {
+        let mut b = base.clone();
+        b[k] = json!(v);
+        let (s, _, _) = call(&app, "PUT", "/api/settings", Some(&c), Some(b)).await;
+        assert_eq!(s == StatusCode::OK, ok, "{k}={v}");
+    }
+    call(&app, "PUT", "/api/settings", Some(&c), Some(base)).await;
+    let (_, s1, _) = call(&app, "GET", "/api/settings", Some(&c), None).await;
+    assert_eq!(s1["port_scan_hours"].as_i64(), Some(720), "kept when not sent");
+}
+
+const PORTS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<?xml-stylesheet href="file:///usr/bin/../share/nmap/nmap.xsl" type="text/xsl"?>
+<nmaprun scanner="nmap" args="nmap -Pn -sS --top-ports 100 -oX - 192.168.1.64">
+<host><status state="up"/><address addr="192.168.1.64" addrtype="ipv4"/><address addr="AA:BB:CC:00:00:64" addrtype="mac"/>
+ <ports><extraports state="closed" count="96"/>
+  <port protocol="tcp" portid="80"><state state="open"/><service name="http"/></port>
+  <port protocol="tcp" portid="554"><state state="open"/><service name="rtsp"/></port>
+  <port protocol="tcp" portid="23"><state state="open"/><service name="telnet"/></port>
+  <port protocol="tcp" portid="22"><state state="filtered"/><service name="ssh"/></port>
+  <port protocol="tcp" portid="8000"><state state="closed"/></port>
+ </ports></host>
+<host><status state="up"/><address addr="192.168.1.103" addrtype="ipv4"/><ports><extraports state="closed" count="100"/></ports></host>
+</nmaprun>"#;
+
+#[test]
+fn port_scan_xml_is_parsed() {
+    let r = parse_ports_xml(PORTS_XML).unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].0, "192.168.1.64");
+    let p: Vec<(i32, &str, Option<&str>)> = r[0].1.iter().map(|p| (p.port, p.proto.as_str(), p.service.as_deref())).collect();
+    assert_eq!(p, vec![(80, "tcp", Some("http")), (554, "tcp", Some("rtsp")), (23, "tcp", Some("telnet"))], "only open ports");
+    assert_eq!(r[1], ("192.168.1.103".to_string(), vec![]));
+    assert!(parse_ports_xml("<nmaprun").is_err());
+    assert!(risky_port(23) && risky_port(5555) && !risky_port(443) && !risky_port(554));
+}
+
+#[tokio::test]
+async fn open_ports_are_stored_and_changes_logged() {
+    setup!(_g, st);
+    scan_at(&st, &[host("192.168.1.64", Some("AA:BB:CC:00:00:64"))], Utc::now()).await;
+    let id = dev_id_by_mac(&st, "AA:BB:CC:00:00:64").await;
+    sqlx::query("UPDATE devices SET alias='Cam 1' WHERE id=$1").bind(id).execute(&st.db).await.unwrap();
+    let p = |port: i32, s: &str| OpenPort { port, proto: "tcp".into(), service: Some(s.into()) };
+    let t = Utc::now();
+    assert_eq!(record_ports(&st.db, &st.log, id, &[p(80, "http"), p(554, "rtsp")], t).await.unwrap(), (2, 0));
+    assert!(st.log.read(10, Some("PORT"), None).is_empty(), "the first scan is stored silently");
+    assert_eq!(record_ports(&st.db, &st.log, id, &[p(80, "http"), p(554, "rtsp")], t + ChDuration::hours(24)).await.unwrap(), (0, 0));
+    assert!(st.log.read(10, Some("PORT"), None).is_empty(), "nothing changed");
+    assert_eq!(record_ports(&st.db, &st.log, id, &[p(80, "http"), p(23, "telnet")], t + ChDuration::hours(48)).await.unwrap(), (1, 1));
+    let ev: Vec<String> = st.log.read(10, Some("PORT"), None).iter().map(|e| e["msg"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ev.len(), 2);
+    assert!(ev.iter().any(|m| m == "New open port(s) on Cam 1 (192.168.1.64): 23/tcp (telnet) – insecure remote access, check the device!"), "{ev:?}");
+    assert!(ev.iter().any(|m| m == "Port(s) closed on Cam 1 (192.168.1.64): 554/tcp (rtsp)"), "{ev:?}");
+
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, r, _) = call(&app, "GET", &format!("/api/devices/{id}/ports"), Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let ports: Vec<(i64, bool)> = r["ports"].as_array().unwrap().iter().map(|x| (x["port"].as_i64().unwrap(), x["risky"].as_bool().unwrap())).collect();
+    assert_eq!(ports, vec![(23, true), (80, false)]);
+    let first: DateTime<Utc> = serde_json::from_value(r["ports"][1]["first_seen"].clone()).unwrap();
+    assert_eq!(first.timestamp(), t.timestamp(), "open since the first scan");
+    assert!(r["scanned_at"].is_string());
+    assert_eq!((r["interval_hours"].as_i64(), r["top_ports"].as_i64()), (Some(24), Some(100)));
+    let (s, _, _) = call(&app, "GET", "/api/devices/999999/ports", Some(&c), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // manual scan of an offline device is refused (no nmap call)
+    sqlx::query("UPDATE devices SET last_seen = now() - interval '1 day' WHERE id=$1").bind(id).execute(&st.db).await.unwrap();
+    let (s, _, _) = call(&app, "POST", &format!("/api/devices/{id}/portscan"), Some(&c), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(&app, "POST", "/api/devices/999999/portscan", Some(&c), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // deleting the device removes its ports
+    call(&app, "DELETE", &format!("/api/devices/{id}"), Some(&c), None).await;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM device_ports").fetch_one(&st.db).await.unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn devices_due_for_a_port_scan() {
+    setup!(_g, st);
+    let now = Utc::now();
+    scan_at(&st, &[host("192.168.1.70", Some("AA:00:00:00:07:00")), host("192.168.1.71", Some("AA:00:00:00:07:01")),
+                   host("192.168.1.72", Some("AA:00:00:00:07:02")), host("192.168.1.73", None)], now).await;
+    scan_at(&st, &[host("192.168.1.74", Some("AA:00:00:00:07:04"))], now - ChDuration::days(2)).await;
+    let a = dev_id_by_mac(&st, "AA:00:00:00:07:00").await;
+    let b = dev_id_by_mac(&st, "AA:00:00:00:07:01").await;
+    let c = dev_id_by_mac(&st, "AA:00:00:00:07:02").await;
+    sqlx::query("UPDATE devices SET ports_attempted_at = now() - interval '2 hours' WHERE id=$1").bind(a).execute(&st.db).await.unwrap();
+    sqlx::query("UPDATE devices SET ports_attempted_at = now() - interval '30 hours' WHERE id=$1").bind(b).execute(&st.db).await.unwrap();
+    let due: Vec<i32> = devices_due_for_port_scan(&st.db, 24, 195, now).await.unwrap().into_iter().map(|d| d.0).collect();
+    assert_eq!(due, vec![c, b], "never scanned first, then the oldest; not: recently scanned, offline, without MAC (this server)");
+    let due: Vec<i32> = devices_due_for_port_scan(&st.db, 1, 195, now).await.unwrap().into_iter().map(|d| d.0).collect();
+    assert_eq!(due, vec![c, b, a]);
+}
+
+#[tokio::test]
+async fn router_mac_change_is_a_security_event() {
+    setup!(_g, st);
+    let t = Utc::now();
+    let gw = |mac: &str| host("192.168.1.1", Some(mac));
+    // first sighting: remembered silently
+    check_gateway(&st.db, &st.log, "192.168.1.1", &[gw("50:C7:BF:00:00:01"), host("192.168.1.5", Some("AA:00:00:00:00:05"))], t).await.unwrap();
+    assert!(st.log.read(10, Some("SECURITY"), None).is_empty());
+    assert_eq!(load_gateway(&st.db).await.unwrap().map(|g| g.1), Some("50:C7:BF:00:00:01".into()));
+    // same router, router not in this scan: nothing
+    check_gateway(&st.db, &st.log, "192.168.1.1", &[gw("50:c7:bf:00:00:01")], t).await.unwrap();
+    check_gateway(&st.db, &st.log, "192.168.1.1", &[host("192.168.1.5", Some("AA:00:00:00:00:05"))], t).await.unwrap();
+    assert!(st.log.read(10, Some("SECURITY"), None).is_empty(), "MAC compared case-insensitively");
+    // another MAC answers for the router
+    check_gateway(&st.db, &st.log, "192.168.1.1", &[gw("66:66:66:00:00:66")], t + ChDuration::minutes(1)).await.unwrap();
+    let ev = st.log.read(10, Some("SECURITY"), None);
+    assert_eq!(ev.len(), 1);
+    let m = ev[0]["msg"].as_str().unwrap();
+    assert!(m.starts_with("Router MAC address changed: 192.168.1.1 was MAC 50:C7:BF:00:00:01") && m.contains("now MAC 66:66:66:00:00:66") && m.contains("ARP spoofing"), "{m}");
+    check_gateway(&st.db, &st.log, "192.168.1.1", &[gw("66:66:66:00:00:66")], t + ChDuration::minutes(2)).await.unwrap();
+    assert_eq!(st.log.read(10, Some("SECURITY"), None).len(), 1, "logged once, the new MAC is now known");
+    // two MACs answer as the router at once: logged once per combination
+    let both = [gw("66:66:66:00:00:66"), gw("77:77:77:00:00:77")];
+    check_gateway(&st.db, &st.log, "192.168.1.1", &both, t + ChDuration::minutes(3)).await.unwrap();
+    check_gateway(&st.db, &st.log, "192.168.1.1", &both, t + ChDuration::minutes(4)).await.unwrap();
+    let ev = st.log.read(10, Some("SECURITY"), None);
+    assert_eq!(ev.len(), 2);
+    assert!(ev[0]["msg"].as_str().unwrap().starts_with("Several devices answer as the router 192.168.1.1: MAC 66:66:66:00:00:66, 77:77:77:00:00:77"));
+    assert_eq!(load_gateway(&st.db).await.unwrap().map(|g| g.1), Some("66:66:66:00:00:66".into()), "no change while ambiguous");
+    // another network / router IP: remembered without alarm
+    check_gateway(&st.db, &st.log, "10.0.0.1", &[host("10.0.0.1", Some("88:88:88:00:00:88"))], t).await.unwrap();
+    assert_eq!(st.log.read(10, Some("SECURITY"), None).len(), 2);
+    assert_eq!(load_gateway(&st.db).await.unwrap().map(|g| (g.0, g.1)), Some(("10.0.0.1".into(), "88:88:88:00:00:88".into())));
+}
+
+
+// ======================= v0.18: internet check settings =======================
+
+#[test]
+fn internet_targets_and_dns_name_are_validated() {
+    assert_eq!(parse_targets("1.1.1.1, 8.8.8.8").unwrap(), vec!["1.1.1.1", "8.8.8.8"]);
+    assert_eq!(parse_targets(" 9.9.9.9\n208.67.222.222;1.1.1.1 ").unwrap(), vec!["9.9.9.9", "208.67.222.222", "1.1.1.1"]);
+    assert_eq!(parse_targets("1.1.1.1,1.1.1.1").unwrap(), vec!["1.1.1.1"], "duplicates removed");
+    assert_eq!(parse_targets("2606:4700:4700::1111").unwrap(), vec!["2606:4700:4700::1111"], "IPv6");
+    for bad in ["", " , ", "one.one.one.one", "1.1.1", "0.0.0.0", "224.0.0.1", "1.1.1.1, x", "1.1.1.1,2.2.2.2,3.3.3.3,4.4.4.4,5.5.5.5,6.6.6.6"] {
+        assert!(parse_targets(bad).is_err(), "{bad:?}");
+    }
+    for ok in ["www.google.com", "cloudflare.com", "seznam.cz.", "a-b.example.org"] {
+        assert!(valid_dns_name(ok), "{ok}");
+    }
+    for bad in ["", "localhost", "1.1.1.1", "-a.com", "a..com", "a_b.com", "a b.com", &format!("{}.com", "x".repeat(64))] {
+        assert!(!valid_dns_name(bad), "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn internet_settings_api() {
+    setup!(_g, st);
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, r, _) = call(&app, "GET", "/api/internet-settings", Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r, json!({"enabled": true, "interval": 60, "targets": ["1.1.1.1", "8.8.8.8"], "dns_name": "www.google.com",
+                         "defaults": {"interval": 60, "targets": ["1.1.1.1", "8.8.8.8"], "dns_name": "www.google.com"}}));
+    let (s, r, _) = call(&app, "PUT", "/api/internet-settings", Some(&c), Some(json!({"interval": 30, "targets": "9.9.9.9, 1.0.0.1", "dns_name": "seznam.cz"}))).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!((r["interval"].as_i64(), r["targets"].clone(), r["dns_name"].as_str()), (Some(30), json!(["9.9.9.9", "1.0.0.1"]), Some("seznam.cz")));
+    assert!(st.log.read(1, Some("SYSTEM"), None)[0]["msg"].as_str().unwrap().contains("every 30 s, ping 9.9.9.9, 1.0.0.1, DNS seznam.cz"));
+    // targets as a list, partial update keeps the rest
+    let (_, r, _) = call(&app, "PUT", "/api/internet-settings", Some(&c), Some(json!({"targets": ["8.8.4.4"]}))).await;
+    assert_eq!((r["targets"].clone(), r["interval"].as_i64()), (json!(["8.8.4.4"]), Some(30)));
+    for bad in [json!({"interval": 5}), json!({"interval": 3601}), json!({"targets": "dns.google"}), json!({"targets": []}), json!({"targets": 5}), json!({"dns_name": "8.8.8.8"})] {
+        let (s, _, _) = call(&app, "PUT", "/api/internet-settings", Some(&c), Some(bad.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // off / on
+    let (_, r, _) = call(&app, "PUT", "/api/internet-settings", Some(&c), Some(json!({"enabled": false}))).await;
+    assert_eq!(r["enabled"], false);
+    assert_eq!(st.log.read(1, Some("SYSTEM"), None)[0]["msg"], "Internet check switched off");
+    let (_, i, _) = call(&app, "GET", "/api/internet", Some(&c), None).await;
+    assert_eq!((i["enabled"].as_bool(), i["targets"].clone()), (Some(false), json!(["8.8.4.4"])));
+    let cfg = load_internet_cfg(&st.db).await;
+    assert_eq!(cfg, InternetCfg { enabled: false, interval: 30, targets: vec!["8.8.4.4".into()], dns_name: "seznam.cz".into() });
+    // in the backup and restored
+    let (_, bk, _) = call(&app, "GET", "/api/backup", Some(&c), None).await;
+    assert_eq!(bk["internet"], json!({"targets": ["8.8.4.4"], "dns_name": "seznam.cz"}));
+    assert_eq!((bk["settings"]["internet_enabled"].as_i64(), bk["settings"]["internet_interval"].as_i64()), (Some(0), Some(30)));
+    call(&app, "PUT", "/api/internet-settings", Some(&c), Some(json!({"enabled": true, "interval": 60, "targets": ["1.1.1.1"], "dns_name": "www.google.com"}))).await;
+    let (s, r, _) = call(&app, "POST", "/api/restore", Some(&c), Some(bk)).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(load_internet_cfg(&st.db).await, cfg);
+    let (s, _, _) = call(&app, "PUT", "/api/internet-settings", None, Some(json!({"enabled": true}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn internet_settings_from_0_17_interval_zero_means_off() {
+    setup!(_g, st);
+    sqlx::query("INSERT INTO settings(key,value) VALUES('internet_interval','0')").execute(&st.db).await.unwrap();
+    let c = load_internet_cfg(&st.db).await;
+    assert_eq!((c.enabled, c.interval), (false, 60));
+    sqlx::query("UPDATE settings SET value='120' WHERE key='internet_interval'").execute(&st.db).await.unwrap();
+    let c = load_internet_cfg(&st.db).await;
+    assert_eq!((c.enabled, c.interval), (true, 120));
+    // broken stored values fall back to the defaults
+    sqlx::query("INSERT INTO settings(key,value) VALUES('internet_targets','nonsense'),('internet_dns','x')").execute(&st.db).await.unwrap();
+    let c = load_internet_cfg(&st.db).await;
+    assert_eq!((c.targets.clone(), c.dns_name.as_str()), (vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()], "www.google.com"));
+}
+
+#[tokio::test]
+async fn internet_check_with_three_targets() {
+    setup!(_g, st);
+    let c = InetCheck { gateway_ms: Some(0.5), targets: vec![("9.9.9.9".into(), None), ("1.1.1.1".into(), Some(12.5)), ("8.8.8.8".into(), Some(8.25))], dns_ms: Some(3.0) };
+    assert!(c.internet_ok());
+    assert_eq!(c.best_ms(), Some(8.25));
+    record_internet(&st.db, &st.log, &c, Utc::now()).await.unwrap();
+    let app = build_app(st);
+    let cookie = login(&app, "admin", "admin").await.unwrap();
+    let (_, r, _) = call(&app, "GET", "/api/internet", Some(&cookie), None).await;
+    assert_eq!(r["last"]["targets"], json!([{"ip": "9.9.9.9", "ms": null}, {"ip": "1.1.1.1", "ms": 12.5}, {"ip": "8.8.8.8", "ms": 8.25}]));
+    assert!((r["series"][0]["ms"].as_f64().unwrap() - 8.25).abs() < 1e-9, "chart uses the fastest answer");
+    assert_eq!(r["outage_after"], 2);
+}
+
+#[tokio::test]
+async fn device_csv_contains_ports_ips_wakes_flags_and_lldp() {
+    setup!(_g, st);
+    let id = device_with_history(&st).await; // MAC AA:BB:CC:00:00:80, IP 192.168.1.80
+    sqlx::query("UPDATE devices SET watch=TRUE, ping=TRUE, ping_down=TRUE WHERE id=$1").bind(id).execute(&st.db).await.unwrap();
+    let p = |port: i32, s: &str| OpenPort { port, proto: "tcp".into(), service: Some(s.into()) };
+    record_ports(&st.db, &st.log, id, &[p(80, "http"), p(23, "telnet")], Utc::now()).await.unwrap();
+    sqlx::query("INSERT INTO ip_history(device_id, ip, ts) VALUES($1,'192.168.1.79', now() - interval '20 days'), ($1,'192.168.1.80', now() - interval '5 days')")
+        .bind(id).execute(&st.db).await.unwrap();
+    sqlx::query("INSERT INTO wake_schedules(device_id, time_of_day, days) VALUES($1,'07:30',31)").bind(id).execute(&st.db).await.unwrap();
+    sqlx::query("INSERT INTO wake_schedules(device_id, once_at, enabled) VALUES($1, now() + interval '2 days', FALSE)").bind(id).execute(&st.db).await.unwrap();
+    let mut n = parse_lldp(&lldp_frame(false)).unwrap();
+    n.src_mac = "AA:BB:CC:00:00:80".into();
+    store_neighbor(&st.db, &st.log, &n, "eno1", Utc::now()).await.unwrap();
+
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, _, body) = get_raw(&app, &format!("/api/devices/{id}/export.csv"), Some(&c)).await;
+    assert_eq!(s, StatusCode::OK);
+    let has = |l: &str| body.lines().any(|x| x.starts_with(l));
+    for l in [r#""device","watch_online_offline","yes""#, r#""device","ping_monitoring","yes""#, r#""device","ping_down","yes""#, r#""device","ip_conflict","no""#, r#""device","ports_scanned","#,
+              r#""open_port","23/tcp","telnet","since "#, r#""open_port","80/tcp","http","since "#,
+              r#""ip_history","192.168.1.80","#, r#""ip_history","192.168.1.79","#,
+              r#""wake_schedule","weekly Mon,Tue,Wed,Thu,Fri 07:30","active","next "#, r#""wake_schedule","once "#,
+              r#""network_device","protocol","LLDP""#, r#""network_device","name","SW-Office""#, r#""network_device","type","switch""#, r#""network_device","server_connected_to_port","gi0/3""#] {
+        assert!(has(l), "missing {l}\n{body}");
+    }
+    assert!(body.lines().any(|x| x.starts_with(r#""open_port","23/tcp""#) && x.ends_with(r#" – insecure""#)), "{body}");
+    assert!(body.lines().any(|x| x.starts_with(r#""wake_schedule","once "#) && x.contains(r#","off","#)));
+    let ip_rows: Vec<&str> = body.lines().filter(|x| x.starts_with(r#""ip_history""#)).collect();
+    assert!(ip_rows[0].contains("192.168.1.80"), "newest IP first: {ip_rows:?}");
+}
+
+// ======================= v0.19: speed, efficiency, stability =======================
+
+#[tokio::test]
+async fn performance_indexes_exist() {
+    setup!(_g, st);
+    let idx: Vec<String> = sqlx::query_scalar("SELECT indexname::text FROM pg_indexes WHERE schemaname='public'").fetch_all(&st.db).await.unwrap();
+    for i in ["devices_ip_idx", "devices_mac_idx", "scans_net_ts_idx", "ping_ts_brin", "presence_dev_idx", "presence_end_idx", "internet_checks_ts_idx", "ip_history_ip_idx"] {
+        assert!(idx.iter().any(|x| x == i), "missing index {i}");
+    }
+    // init is idempotent (every start runs it)
+    init_db(&st.db).await.unwrap();
+}
+
+#[tokio::test]
+async fn retention_deletes_in_batches() {
+    setup!(_g, st);
+    scan_at(&st, &[host("192.168.1.180", Some("AA:00:00:00:18:00"))], Utc::now()).await;
+    let id = dev_id_by_mac(&st, "AA:00:00:00:18:00").await;
+    // 45 000 old rows -> 3 batches, 100 recent rows stay
+    sqlx::query("INSERT INTO ping_results(device_id, ts, rtt_ms) SELECT $1, now() - interval '400 days' - g * interval '1 s', 1.0 FROM generate_series(1, 45000) g")
+        .bind(id).execute(&st.db).await.unwrap();
+    sqlx::query("INSERT INTO ping_results(device_id, ts, rtt_ms) SELECT $1, now() - g * interval '1 min', 1.0 FROM generate_series(1, 100) g")
+        .bind(id).execute(&st.db).await.unwrap();
+    assert_eq!(delete_older(&st.db, "ping_results", "ts", 365).await.unwrap(), 45_000);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM ping_results").fetch_one(&st.db).await.unwrap();
+    assert_eq!(left, 100);
+    assert_eq!(delete_older(&st.db, "ping_results", "ts", 365).await.unwrap(), 0, "nothing left to delete");
+    // the other tables of the hourly cleanup
+    for (t, c) in [("presence", "end_ts"), ("scans", "ts"), ("internet_checks", "ts")] {
+        delete_older(&st.db, t, c, 365).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn scan_of_500_hosts_is_fast_and_correct() {
+    setup!(_g, st);
+    let nid = net_id(&st).await;
+    let hosts = |ip_shift: u32| -> Vec<Host> {
+        (0..500u32).map(|i| {
+            let ip = if i == 7 { format!("10.1.{}.{}", 9, 200 + ip_shift) } else { format!("10.1.{}.{}", i / 250, i % 250 + 1) };
+            host(&ip, Some(&format!("AA:00:00:00:{:02X}:{:02X}", i / 256, i % 256)))
+        }).collect()
+    };
+    let t0 = Utc::now() - ChDuration::minutes(10);
+    let mut times = vec![];
+    for (k, shift) in [(0, 0), (1, 0), (2, 1)] {
+        let start = std::time::Instant::now();
+        record_scan(&st.db, &st.log, nid, &hosts(shift), 195, t0 + ChDuration::minutes(k), 5).await.unwrap();
+        times.push(start.elapsed().as_millis());
+    }
+    eprintln!("record_scan 500 hosts: first {} ms, repeat {} ms, with IP change {} ms", times[0], times[1], times[2]);
+    assert!(times.iter().all(|t| *t < 10_000), "{times:?}");
+    let (devs, sess, ips): (i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM devices), (SELECT count(*) FROM presence), (SELECT count(*) FROM ip_history)")
+        .fetch_one(&st.db).await.unwrap();
+    assert_eq!((devs, sess, ips), (500, 500, 501), "sessions extended (not new ones), one IP change recorded");
+    let longest: f64 = sqlx::query_scalar("SELECT max(EXTRACT(EPOCH FROM end_ts - start_ts))::float8 FROM presence").fetch_one(&st.db).await.unwrap();
+    assert_eq!(longest, 120.0);
+    assert_eq!(st.log.read(10, Some("IP_CHANGE"), None).len(), 1);
+    // a gap longer than the grace period opens a new session
+    record_scan(&st.db, &st.log, nid, &hosts(1)[..1], 195, t0 + ChDuration::minutes(30), 5).await.unwrap();
+    let sess: i64 = sqlx::query_scalar("SELECT count(*) FROM presence").fetch_one(&st.db).await.unwrap();
+    assert_eq!(sess, 501);
+}
+
+#[tokio::test]
+async fn device_list_connected_time_matches_the_sessions() {
+    setup!(_g, st);
+    let a = device_with_history(&st).await; // sessions 240 h (60 min), 50 h (30 min), 5 h (120 min) ago
+    scan_at(&st, &[host("192.168.1.181", Some("AA:00:00:00:18:01"))], Utc::now()).await;
+    let b = dev_id_by_mac(&st, "AA:00:00:00:18:01").await;
+    for (period, expect_a) in [("all", 210.0 * 60.0), ("7d", 150.0 * 60.0), ("24h", 120.0 * 60.0)] {
+        let list = fetch_devices(&st.db, period, None).await.unwrap();
+        let secs = |id: i32| list.iter().find(|d| d["id"] == id).unwrap()["connected_secs"].as_f64().unwrap();
+        assert!((secs(a) - expect_a).abs() < 2.0, "{period}: {}", secs(a));
+        assert!(secs(b) < 5.0, "{period}: just appeared");
+        // one device only (device detail / CSV)
+        let one = fetch_devices_where(&st.db, period, None, Some(a)).await.unwrap();
+        assert_eq!(one.len(), 1);
+        assert!((one[0]["connected_secs"].as_f64().unwrap() - expect_a).abs() < 2.0);
+    }
+    let list = fetch_devices(&st.db, "all", None).await.unwrap();
+    assert_eq!(list[0]["id"], b, "online devices first");
+}
+
+#[tokio::test]
+async fn a_failed_port_scan_attempt_is_not_retried_at_once() {
+    setup!(_g, st);
+    let now = Utc::now();
+    scan_at(&st, &[host("192.168.1.182", Some("AA:00:00:00:18:02")), host("192.168.1.183", Some("AA:00:00:00:18:03"))], now).await;
+    let a = dev_id_by_mac(&st, "AA:00:00:00:18:02").await;
+    // tried (no answer), never scanned successfully
+    sqlx::query("UPDATE devices SET ports_attempted_at = now() WHERE id=$1").bind(a).execute(&st.db).await.unwrap();
+    let due: Vec<i32> = devices_due_for_port_scan(&st.db, 24, 195, now).await.unwrap().into_iter().map(|d| d.0).collect();
+    assert!(!due.contains(&a), "{due:?}");
+    assert_eq!(due.len(), 1);
+    // its first real scan is still stored silently
+    record_ports(&st.db, &st.log, a, &[OpenPort { port: 80, proto: "tcp".into(), service: None }], now).await.unwrap();
+    assert!(st.log.read(10, Some("PORT"), None).is_empty());
 }

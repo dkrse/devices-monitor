@@ -20,7 +20,11 @@ Written in **Rust** (Axum + SQLx), stores data in **PostgreSQL**, runs in **Dock
 - **IP history** per device (with other devices that used the same IP), `IP_CHANGE` log events and an **IP conflict** tag when two MACs answer with the same IP in one scan.
 - **Event log** (`events.log` + *Log* tab): new device, online / offline of watched devices, ping down / up, IP change, wake, scan stalled / resumed.
 - **Ping monitoring** for selected devices: latency, availability for 24 h / 7 d / 30 d, down / up events.
-- **Wake-on-LAN** – manual, **once at a date and time** or **weekly** (time + days of the week). A wake more than 10 min late (app was down) is skipped.
+- **Network devices via LLDP / CDP**: managed switches, access points, routers and IP phones that announce themselves (interval set on the device, typically 30 s) are listed on the *Networks* page (type, IP, MAC, the port this server is connected to) and get a badge in the device list. Settings: active while heard within N seconds (default 120), 0 = do not listen. Unmanaged switches send nothing and cannot be discovered.
+- **Internet monitoring** (*Internet* tab; *Settings → Internet monitoring*: on / off, interval, 1–5 IP addresses to ping – default 1.1.1.1, 8.8.8.8 – and the host name for the DNS check): availability for 24 h / 7 d / 30 d, response time and lost checks chart, last check (router, every ping target, DNS), outages with start, end, duration and cause (*router does not respond* vs. *internet provider*, DNS-only outages); an outage needs 2 failed checks in a row; `INTERNET` log events.
+- **Open ports** per device (device detail): periodic TCP scan of the 100 most common ports of online devices (interval in hours in Settings, 0 = off) + *Scan ports now*; links to web interfaces, *insecure* badge for telnet / FTP / ADB / VNC / RDP; new and closed ports are logged (`PORT`).
+- **Router MAC watch**: if another MAC answers for the router IP, or several at once, a `SECURITY` event is logged (possible ARP spoofing / second router).
+- **Wake-on-LAN** – manual, **once at a date and time** or **weekly** (time + days of the week). A wake more than 10 min late (app was down) is skipped. One-time schedules are removed once their date has passed (logged).
 - **Backup / restore** as a **ZIP archive** with everything: settings, names, notes, flags, networks, wake schedules, user accounts (password hashes) and the history of a chosen period (sessions, ping results, IP history, scans, event log). Restore from an uploaded file or directly from a stored backup; missing history is added, existing data is kept, restoring twice changes nothing.
 - **Automatic backup** daily / weekly (default) / monthly / never into a directory chosen in Settings (server-side directory picker; default `/data/backups` or `BACKUP_DIR`). History period: last 7 / 30 / 90 / 365 days or everything. Backups are **never deleted automatically**. In Docker only mounted directories (e.g. `/data`) survive a rebuild.
 - **Log → device**: log entries link to the device they are about (by MAC, device id or IP).
@@ -33,11 +37,12 @@ Written in **Rust** (Axum + SQLx), stores data in **PostgreSQL**, runs in **Dock
 
 | | |
 |---|---|
-| ![Devices](docs/screenshots/03-devices.png) **Devices** – status, connected time, badges (watch, ping, wake, unknown, random MAC, IP conflict, ping down), filters *unknown / random MAC only*, *Approve / Delete shown* | ![Device detail](docs/screenshots/04-device-detail.png) **Device detail** of a phone with a random MAC – actions, tip to turn off the private MAC, wake schedule, **IP history** with other devices that used the same IP, statistics |
-| ![Device statistics](docs/screenshots/05-device-statistics.png) **Statistics of a workday device** – wake schedules, hour-of-day / weekday profile, day timeline, connected time, recent sessions (24 h) | ![Wake schedule](docs/screenshots/11-wake-schedule.png) **Scheduled Wake-on-LAN** – once (`dd-mm-yyyy hh:mm`) or weekly (time + days), next / last run |
-| ![Log](docs/screenshots/07-log.png) **Event log** – new device, online / offline, ping, IP change, wake, system; *device* link opens the device | ![Settings](docs/screenshots/08-settings.png) **Settings** – scanning, cleanup of unknown devices, status (health), backup, account, appearance |
+| ![Overview](docs/screenshots/02-overview.png) **Overview** – online now, known / new / unknown devices, charts, longest connected, vendors | ![Internet](docs/screenshots/14-internet.png) **Internet** – availability 24 h / 7 d / 30 d, response time and lost checks, last check per target, outages with cause |
+| ![Devices](docs/screenshots/03-devices.png) **Devices** – status, connected time, badges (watch, ping, wake, access point / switch / router, unknown, random MAC, IP conflict, ping down), filters, *Approve / Delete shown* | ![Device detail](docs/screenshots/04-device-detail.png) **Device detail** of a phone with a random MAC – actions, tip to turn off the private MAC, wake schedule, **IP history** with other devices that used the same IP, statistics |
+| ![Device statistics](docs/screenshots/05-device-statistics.png) **Workday PC** – wake schedules, **open ports** (*insecure* RDP), IP history, hour-of-day / weekday profile, day timeline, connected time, recent sessions (24 h) | ![Wake schedule](docs/screenshots/11-wake-schedule.png) **Scheduled Wake-on-LAN** – once (`dd-mm-yyyy hh:mm`) or weekly (time + days), next / last run |
+| ![Log](docs/screenshots/07-log.png) **Event log** – new device, online / offline, ping, IP change, wake, system; *device* link opens the device | ![Settings](docs/screenshots/08-settings.png) **Settings** – scanning, port scan, LLDP, cleanup, **internet monitoring** (on / off, interval, ping targets, DNS name), status, backup, account, appearance |
 | ![Backup](docs/screenshots/12-backup.png) **Backup** – ZIP archive with everything, daily / weekly / monthly / never, history period, stored backups with download / restore | ![Directory picker](docs/screenshots/13-directory-picker.png) **Choosing the backup directory** on the server |
-| ![Networks](docs/screenshots/06-networks.png) **Networks** | ![Light theme](docs/screenshots/10-light-theme.png) **Light theme** (violet accent) |
+| ![Networks](docs/screenshots/06-networks.png) **Networks** + network devices announced via LLDP / CDP | ![Light theme](docs/screenshots/10-light-theme.png) **Light theme** (violet accent) |
 | ![Change password](docs/screenshots/09-change-password.png) **Change password** | ![Login](docs/screenshots/01-login.png) **Sign in** |
 
 Screenshots use fictional demo data; IP addresses and MACs are masked.
@@ -74,11 +79,13 @@ ARP scanning (and therefore MAC addresses) only works from inside the LAN, so th
 
 Scanning is deliberately gentle:
 
-- ARP requests only on the local segment – no port scanning, nothing sent to the internet;
+- the device scan uses ARP requests only on the local segment;
 - `nmap` options `--max-rate 50 --max-parallelism 16 --max-retries 1` → a `/24` scan sends ~515 small ARP requests (most addresses are unused and get one retry) in ~11 s, i.e. ~22 kB;
 - reverse-DNS lookups at the router for hosts that are up;
 - ping monitoring sends one ICMP echo per watched device per ping interval;
-- the *scan interval* is the **pause after a scan**, so scans start every *interval + scan time* (≈ 11 s for a `/24`).
+- the *scan interval* is the **pause after a scan**, so scans start every *interval + scan time* (≈ 11 s for a `/24`);
+- **internet check** (default every 60 s, can be switched off): one ping to the router and to each target (default 1.1.1.1, 8.8.8.8) and one DNS lookup – a few hundred bytes;
+- **port scan** (default every 24 h per online device, 0 = off): TCP SYN to the 100 most common ports, `--max-rate 100 --max-retries 1`, ≈ 200 packets per device. Some IDS / security software may report this as a port scan.
 
 ### Measured
 
@@ -107,6 +114,22 @@ On a 1 Gbit/s link that is ~0.001 % of the capacity. With the default 60 s inter
 The 20 s run (8 min, ~950 samples per device) gave the same picture with no lost packets.
 **Result: no measurable effect** – latency during a scan is the same as between scans (differences of a few hundredths of a millisecond are noise), and of ~13 700 pings exactly one was lost (ESP device, which also shows 70–80 ms spikes without any scan).
 Not measured: throughput (would need a second test host) and the battery impact on sleeping Wi-Fi devices, which have to receive the ARP broadcasts.
+
+## Performance
+
+Measured with a synthetic database of **500 devices and one year of history** (365 k sessions, 2.6 M ping results, 900 k scans, 525 k internet checks), median of 5 requests:
+
+| Request | Time |
+|---|---|
+| Device list – today / all time / this year | 30 / 83 / 129 ms |
+| Overview statistics | 79 ms |
+| Device statistics, ping, CSV | 33–64 ms |
+| Internet tab (24 h / 30 days) | 17 / 55 ms |
+| CSV export of all devices (all time) | 83 ms |
+| Backup archive with 30 days of history (12 MB) | ≈ 3 s |
+| Recording one scan of 500 hosts | ≈ 0.3 s |
+
+Old rows are deleted hourly in batches of 20 000 (short locks also after a long downtime).
 
 ## How it works
 
@@ -148,6 +171,10 @@ All endpoints (except `POST /api/login` and `/`) require the session cookie.
 | GET / PUT | `/api/backup-settings` `{frequency, dir, history_days}` | automatic backup settings |
 | POST | `/api/backups/run` | write a backup now |
 | GET | `/api/fs/dirs?path=` | directory picker (sub-directories on the server) |
+| GET | `/api/neighbors` | network devices announced via LLDP / CDP + listener status |
+| GET | `/api/internet?hours=24\|168\|720` | internet status, availability, latency series, outages, router |
+| GET / POST | `/api/devices/:id/ports`, `/api/devices/:id/portscan` | open ports / scan now |
+| GET / PUT | `/api/internet-settings` `{enabled, interval, targets, dns_name}` | internet check settings |
 | GET (public) | `/api/health` | 200 OK / 503 (DB down or scanning stalled) |
 | GET | `/api/stats`, `/api/export.csv`, `/api/log`, `/api/log/download` | statistics, CSV, log |
 | GET / POST / PUT / DELETE | `/api/networks[/:id]`, `/api/settings`, `/api/scan` | configuration |
