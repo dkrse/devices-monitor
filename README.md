@@ -77,6 +77,8 @@ ARP scanning (and therefore MAC addresses) only works from inside the LAN, so th
 
 ## Network impact
 
+**In short** (measured on a real home network with all checks of 0.19, details below): the app generates **≈ 5 kbit/s** in normal operation and ≈ 50 kbit/s during the ≈ 20 s daily port scan; latency of routers, access points, cameras and Wi-Fi IoT devices **does not change** during device scans or port scans, and **0 of ≈ 14 400 pings were lost**.
+
 Scanning is deliberately gentle:
 
 - the device scan uses ARP requests only on the local segment;
@@ -85,9 +87,10 @@ Scanning is deliberately gentle:
 - ping monitoring sends one ICMP echo per watched device per ping interval;
 - the *scan interval* is the **pause after a scan**, so scans start every *interval + scan time* (≈ 11 s for a `/24`);
 - **internet check** (default every 60 s, can be switched off): one ping to the router and to each target (default 1.1.1.1, 8.8.8.8) and one DNS lookup – a few hundred bytes;
-- **port scan** (default every 24 h per online device, 0 = off): TCP SYN to the 100 most common ports, `--max-rate 100 --max-retries 1`, ≈ 200 packets per device. Some IDS / security software may report this as a port scan.
+- **port scan** (default every 24 h per online device, 0 = off): TCP SYN to the 100 most common ports, `--max-rate 100 --max-retries 1`, measured ≈ 190 packets per device (SYN + answers), all devices in ≈ 20 s. Some IDS / security software may report this as a port scan;
+- the **LLDP / CDP** listener only listens and sends nothing.
 
-### Measured
+### Measured (device scan only, 28-11-2026)
 
 Measured on a real home network (wired gigabit server, `/24`, ~20 devices online incl. Wi-Fi cameras and ESP IoT devices) on 28-11-2026.
 Traffic was captured with `tcpdump` on the server; latency was measured with `ping -i 0.5` to five devices for the whole time and split into samples taken **during** a scan and **between** scans (scan start / end from the `scans` table).
@@ -114,6 +117,37 @@ On a 1 Gbit/s link that is ~0.001 % of the capacity. With the default 60 s inter
 The 20 s run (8 min, ~950 samples per device) gave the same picture with no lost packets.
 **Result: no measurable effect** – latency during a scan is the same as between scans (differences of a few hundredths of a millisecond are noise), and of ~13 700 pings exactly one was lost (ESP device, which also shows 70–80 ms spikes without any scan).
 Not measured: throughput (would need a second test host) and the battery impact on sleeping Wi-Fi devices, which have to receive the ARP broadcasts.
+
+### Measured again with all checks of 0.19 (29-11-2026)
+
+Same network (~18 devices online), version 0.19 with the default settings: device scan every 60 s, internet check every 60 s, port scan every 24 h.
+Two runs: **15 min of normal operation** with one periodic port scan (16 devices, 20 s), and **7 min with the port scan running back to back** (14 scans, port scan active 237 s of 423 s) to get enough latency samples during a port scan.
+Scripts: [`tools/network-impact`](tools/network-impact).
+
+**Traffic of the app, normal operation (15 min):**
+
+| Traffic | Packets | Average |
+|---|---|---|
+| Device scan (ARP) | 6 958 | 3.1 kbit/s |
+| Port scan – SYN + answers (one scan of 16 devices, ≈ 190 packets per device) | 2 958 | 1.7 kbit/s (during the 20 s of the scan ≈ 77 kbit/s, peak 100 packets/s) |
+| DNS (internet check + reverse DNS of the scan) | 473 | 0.4 kbit/s |
+| Internet check (ping to 1.1.1.1 / 8.8.8.8) | 60 | 0.1 kbit/s |
+| **Total** | | **≈ 5.2 kbit/s** |
+
+While a port scan is running the app sends ≈ 50 kbit/s (peaks up to 182 packets/s in one second); a port scan of all devices runs once per 24 h and takes ≈ 20 s.
+
+**Latency (ping every 0.5 s) idle vs. during a port scan vs. during a device scan** – back-to-back port scans, ~290 / ~485 / ~59 samples per device:
+
+| Device | Idle: median / p95 / p99 | During a port scan | During a device scan | Lost |
+|---|---|---|---|---|
+| Router (wired) | 0.69 / 0.89 / 0.95 ms | 0.54 / 0.75 / 0.82 ms | 0.64 / 0.79 / 0.83 ms | 0 |
+| Wi-Fi access point | 0.44 / 0.68 / 0.69 ms | 0.36 / 0.45 / 0.48 ms | 0.38 / 0.65 / 0.68 ms | 0 |
+| ESP IoT device (Wi-Fi) | 1.72 / 2.84 / 4.41 ms | 1.56 / 3.37 / 5.00 ms | 1.64 / 4.12 / 4.56 ms | 0 |
+| IP camera 1 | 1.73 / 2.41 / 2.91 ms | 1.64 / 2.51 / 3.09 ms | 1.69 / 2.45 / 2.61 ms | 0 |
+| IP camera 3 | 0.64 / 1.35 / 1.94 ms | 0.51 / 1.26 / 1.74 ms | 0.52 / 0.85 / 1.22 ms | 0 |
+
+The 15-min run gave the same picture (router 0.72 / 0.91 ms idle vs. 0.55 / 0.74 ms during the port scan, 0 lost of ~6 000 pings).
+**Result: no measurable slowdown** – medians during a port scan are even slightly lower (the server's NIC / CPU stays in a busier, lower-latency state), the p95 / p99 of the Wi-Fi ESP device moves by about half a millisecond, which is within its normal variation, and **not a single ping of ~8 400 + ~6 000 was lost**. The internet check and the LLDP listener (only listens) add nothing noticeable.
 
 ## Performance
 

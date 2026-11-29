@@ -18,6 +18,7 @@ Measured on a synthetic database with 500 devices and a year of history (see REA
 - UI: only one refresh at a time – a slow request no longer piles up behind the 30 s timer; a tab switch during a refresh runs it once more afterwards.
 
 ### Documentation
+- **Network impact measured again** on the real network with all checks of 0.19 (README → *Network impact*): app traffic ≈ 5.2 kbit/s in normal operation (≈ 50 kbit/s during the ≈ 20 s daily port scan), **no measurable latency increase and 0 lost pings** during device scans and port scans (≈ 14 400 pings). Measurement scripts in `tools/network-impact`; the *Network impact* section starts with a short summary of the result and lists the measured packets per device of the port scan (≈ 190).
 - README: *Performance* section with measurements; new screenshots of all pages (fictional demo data, IPs / MACs masked) incl. the new *Internet* tab, open ports and LLDP devices.
 
 ### Fixed
