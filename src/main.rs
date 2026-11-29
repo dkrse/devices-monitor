@@ -21,6 +21,9 @@ use tokio::sync::Notify;
 
 mod eventlog;
 use eventlog::EventLog;
+mod features;
+use features::*;
+mod archive;
 
 #[derive(Clone)]
 struct AppState {
@@ -29,11 +32,31 @@ struct AppState {
     log: Arc<EventLog>,
     /// short-lived cache for the expensive "activity by hour of day" aggregate, keyed by network filter
     by_hour_cache: Arc<std::sync::Mutex<std::collections::HashMap<Option<i32>, (std::time::Instant, Vec<f64>)>>>,
+    /// when the app started (scan watchdog grace at startup)
+    started_at: DateTime<Utc>,
+    /// scan watchdog state: true while scanning is considered stalled (logged once per transition)
+    scan_stalled: Arc<std::sync::atomic::AtomicBool>,
+    /// directory of the automatic daily backups (next to the event log by default)
+    backup_dir: std::path::PathBuf,
+    /// wakes the backup loop after the backup settings changed
+    backup_now: Arc<Notify>,
 }
 
 impl AppState {
     fn new(db: PgPool, log: EventLog) -> Self {
-        AppState { db, scan_now: Arc::new(Notify::new()), log: Arc::new(log), by_hour_cache: Default::default() }
+        let backup_dir = std::env::var("BACKUP_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| log.path().parent().map(|p| p.join("backups")).unwrap_or_else(|| "backups".into()));
+        AppState {
+            db,
+            scan_now: Arc::new(Notify::new()),
+            log: Arc::new(log),
+            by_hour_cache: Default::default(),
+            started_at: Utc::now(),
+            scan_stalled: Default::default(),
+            backup_dir,
+            backup_now: Arc::new(Notify::new()),
+        }
     }
 }
 
@@ -121,11 +144,7 @@ ALTER TABLE devices ADD COLUMN IF NOT EXISTS state_online BOOLEAN;
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS approved BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS ping_fail INT NOT NULL DEFAULT 0;
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS ping_down BOOLEAN NOT NULL DEFAULT FALSE;
--- extra keys (e.g. rotating random MACs) that were merged into a device
-CREATE TABLE IF NOT EXISTS device_aliases (
-    device_key TEXT PRIMARY KEY,
-    device_id INT NOT NULL REFERENCES devices(id) ON DELETE CASCADE
-);
+DROP TABLE IF EXISTS device_aliases;
 CREATE TABLE IF NOT EXISTS ping_results (
     id BIGSERIAL PRIMARY KEY,
     device_id INT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -137,6 +156,27 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- IP addresses a device used (a row per change, first one when the device appeared)
+CREATE TABLE IF NOT EXISTS ip_history (
+    id BIGSERIAL PRIMARY KEY,
+    device_id INT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    ip TEXT NOT NULL,
+    ts TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ip_history_dev_idx ON ip_history(device_id, ts DESC);
+CREATE INDEX IF NOT EXISTS ip_history_ip_idx ON ip_history(ip);
+-- Wake-on-LAN schedules: once (once_at) or weekly (time_of_day 'HH:MM' + days bit mask, Mon = bit 0)
+CREATE TABLE IF NOT EXISTS wake_schedules (
+    id SERIAL PRIMARY KEY,
+    device_id INT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    once_at TIMESTAMPTZ,
+    time_of_day TEXT,
+    days INT NOT NULL DEFAULT 0,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    last_run TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS wake_schedules_dev_idx ON wake_schedules(device_id);
 "#;
 
 fn hash_password(pw: &str) -> String {
@@ -156,25 +196,40 @@ struct Settings {
     retention_days: i64,
     ping_interval: i64,
     ping_fail_threshold: i64,
+    /// delete unknown (not approved, not monitored) devices not seen for this many days; 0 = off
+    cleanup_unknown_days: i64,
+    /// duration of the last scan round over all networks (s) – the real gap between two sightings
+    /// is the pause plus this time
+    round_secs: i64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { scan_interval: 60, offline_after_misses: 3, retention_days: 365, ping_interval: 30, ping_fail_threshold: 3 }
+        Settings { scan_interval: 60, offline_after_misses: 3, retention_days: 365, ping_interval: 30, ping_fail_threshold: 3, cleanup_unknown_days: 0, round_secs: 0 }
     }
 }
 
 impl Settings {
     /// seconds after the last sighting during which a device is still considered connected
     fn grace(&self) -> i64 {
-        self.scan_interval * self.offline_after_misses + 15
+        (self.scan_interval + self.round_secs) * self.offline_after_misses + 15
     }
 }
 
 /// All settings in a single query; missing / invalid values fall back to defaults.
 async fn load_settings(db: &PgPool) -> Settings {
     let mut s = Settings::default();
-    let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings").fetch_all(db).await.unwrap_or_default();
+    // + the duration of the latest scan of every network within the last hour (still one query)
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key, value FROM settings
+         UNION ALL
+         SELECT '_round_ms', COALESCE(SUM(duration_ms), 0)::text FROM (
+            SELECT DISTINCT ON (network_id) duration_ms FROM scans
+            WHERE ts > now() - interval '1 hour' ORDER BY network_id, ts DESC) last",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
     for (k, v) in rows {
         let Ok(v) = v.parse::<i64>() else { continue };
         match k.as_str() {
@@ -183,6 +238,8 @@ async fn load_settings(db: &PgPool) -> Settings {
             "retention_days" => s.retention_days = v,
             "ping_interval" => s.ping_interval = v,
             "ping_fail_threshold" => s.ping_fail_threshold = v,
+            "cleanup_unknown_days" => s.cleanup_unknown_days = v,
+            "_round_ms" => s.round_secs = (v.max(0) + 999) / 1000,
             _ => {}
         }
     }
@@ -194,18 +251,22 @@ async fn grace_secs(db: &PgPool) -> i64 {
     load_settings(db).await.grace()
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
-        .init();
-
-    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+fn main() {
+    // TZ must be set before any thread exists (setenv is not thread-safe)
     let tz = std::env::var("APP_TZ").unwrap_or_else(|_| "Europe/Bratislava".into());
     // log file / CSV times (chrono::Local) must use the same zone as the statistics in the DB
     if std::env::var("TZ").ok().as_deref() != Some(tz.as_str()) {
         std::env::set_var("TZ", &tz);
     }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime").block_on(run(tz));
+}
+
+async fn run(tz: String) {
+    tracing_subscriber::fmt()
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8011".into());
 
     // the DB container may still be starting -> retry instead of crashing
@@ -229,6 +290,9 @@ async fn main() {
     state.log.write("SYSTEM", "Devices Monitor started");
     tokio::spawn(scanner_loop(state.clone()));
     tokio::spawn(pinger_loop(state.clone()));
+    tokio::spawn(wake_scheduler_loop(state.clone()));
+    tokio::spawn(scan_watchdog_loop(state.clone()));
+    tokio::spawn(auto_backup_loop(state.clone()));
     let app = build_app(state);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.unwrap();
@@ -270,6 +334,10 @@ async fn connect_db(url: &str, tz: &str) -> Result<PgPool, sqlx::Error> {
 
 async fn init_db(db: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(SCHEMA).execute(db).await?;
+    // devices from before 0.12 have no IP history yet -> start it with the current IP
+    sqlx::query("INSERT INTO ip_history(device_id, ip, ts) SELECT d.id, d.ip, d.first_seen FROM devices d WHERE NOT EXISTS (SELECT 1 FROM ip_history h WHERE h.device_id=d.id)")
+        .execute(db)
+        .await?;
 
     let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users").fetch_one(db).await?;
     if users == 0 {
@@ -304,11 +372,23 @@ fn build_app(state: AppState) -> Router {
         .route("/api/devices/:id/sessions", get(device_sessions))
         .route("/api/devices/:id/wake", post(wake_device))
         .route("/api/devices/:id/timeline", get(device_timeline))
-        .route("/api/devices/:id/merge", post(merge_device))
-        .route("/api/devices/approve", post(approve_devices))
+                .route("/api/devices/approve", post(approve_devices))
         .route("/api/devices/:id/ping", get(device_ping))
         .route("/api/devices/:id/stats", get(device_stats_api))
         .route("/api/devices/:id/export.csv", get(device_export_csv))
+        .route("/api/devices/:id/ips", get(device_ips))
+        .route("/api/devices/:id/wake-schedules", get(list_wake_schedules).post(create_wake_schedule))
+        .route("/api/wake-schedules/:id", put(update_wake_schedule).delete(delete_wake_schedule))
+        .route("/api/devices/delete", post(delete_devices))
+        .route("/api/backup", get(backup))
+        .route("/api/backups", get(list_backups))
+        .route("/api/backups/:name", get(download_backup))
+        .route("/api/backups/run", post(backup_now))
+        .route("/api/backups/:name/restore", post(restore_stored))
+        .route("/api/backup.zip", get(download_archive))
+        .route("/api/backup-settings", get(get_backup_settings).put(put_backup_settings))
+        .route("/api/fs/dirs", get(list_dirs))
+        .route("/api/restore", post(restore).layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024)))
         .route("/api/export.csv", get(export_csv))
         .route("/api/log", get(read_log))
         .route("/api/log/download", get(download_log))
@@ -322,6 +402,7 @@ fn build_app(state: AppState) -> Router {
         .route("/", get(|| async { Html(include_str!("../static/index.html")) }))
         .route("/api/login", post(login))
         .route("/api/ui", get(get_ui))
+        .route("/api/health", get(health))
         .merge(protected)
         .with_state(state)
 }
@@ -334,7 +415,26 @@ struct CurrentUser {
     username: String,
 }
 
+/// Changing requests must come from this app's own page: a browser marks cross-site requests
+/// (Sec-Fetch-Site) and sends their Origin. Clients without these headers (curl, scripts) are allowed.
+fn cross_site(req: &Request) -> bool {
+    if matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) {
+        return false;
+    }
+    let h = req.headers();
+    if let Some(site) = h.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        return !matches!(site, "same-origin" | "none");
+    }
+    match (h.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()), h.get(axum::http::header::HOST).and_then(|v| v.to_str().ok())) {
+        (Some(origin), Some(host)) => origin.split("://").nth(1) != Some(host),
+        _ => false,
+    }
+}
+
 async fn require_auth(State(st): State<AppState>, jar: CookieJar, mut req: Request, next: Next) -> Response {
+    if cross_site(&req) {
+        return AppError(StatusCode::FORBIDDEN, "Cross-site request blocked".into()).into_response();
+    }
     if let Some(c) = jar.get("sid") {
         if let Ok(Some(row)) = sqlx::query(
             "SELECT u.id, u.username FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.token=$1 AND s.expires_at > now()",
@@ -558,7 +658,11 @@ async fn fetch_devices_where(db: &PgPool, period: &str, network: Option<i32>, on
                           FROM presence p WHERE p.device_id=d.id AND p.end_ts > ps.s), 0)::float8 AS secs,
                 (SELECT p.start_ts FROM presence p WHERE p.device_id=d.id ORDER BY p.end_ts DESC LIMIT 1) AS cur_start,
                 d.note, d.watch, d.ping, d.approved, d.ping_down,
-                ARRAY(SELECT substr(a.device_key, 5) FROM device_aliases a WHERE a.device_id=d.id AND a.device_key LIKE 'mac:%' ORDER BY 1) AS extra_macs
+                -- another online device answered with the same IP in the same scan
+                (d.last_seen > now() - make_interval(secs => $1) AND EXISTS (
+                    SELECT 1 FROM devices o WHERE o.ip=d.ip AND o.id<>d.id AND o.last_seen > now() - make_interval(secs => $1)
+                      AND abs(EXTRACT(EPOCH FROM o.last_seen - d.last_seen)) < 5)) AS ip_conflict,
+                EXISTS (SELECT 1 FROM wake_schedules w WHERE w.device_id=d.id AND w.enabled) AS wake_scheduled
          FROM devices d CROSS JOIN ps LEFT JOIN networks n ON n.id=d.network_id
          WHERE ($3::int IS NULL OR d.network_id=$3) AND ($4::int IS NULL OR d.id=$4)
          ORDER BY online DESC, secs DESC, d.ip"
@@ -578,7 +682,7 @@ async fn fetch_devices_where(db: &PgPool, period: &str, network: Option<i32>, on
                 "note": r.get::<Option<String>,_>(13),
                 "watch": r.get::<bool,_>(14), "ping": r.get::<bool,_>(15),
                 "approved": r.get::<bool,_>(16), "ping_down": r.get::<bool,_>(17),
-                "extra_macs": r.get::<Vec<String>,_>(18),
+                "ip_conflict": r.get::<bool,_>(18), "wake_scheduled": r.get::<bool,_>(19),
                 "random_mac": r.get::<Option<String>,_>(1).as_deref().map(is_random_mac).unwrap_or(false),
                 "online_since": if online { r.get::<Option<DateTime<Utc>>,_>(12) } else { None },
             })
@@ -624,7 +728,8 @@ async fn update_device(State(st): State<AppState>, Path(id): Path<i32>, Json(r):
         .await?;
     }
     if let Some(p) = r.ping {
-        sqlx::query("UPDATE devices SET ping=$1, ping_fail=0, ping_down=FALSE WHERE id=$2").bind(p).bind(id).execute(&st.db).await?;
+        // only a real change resets the failure counter (the UI sends all flags together)
+        sqlx::query("UPDATE devices SET ping=$1, ping_fail=0, ping_down=FALSE WHERE id=$2 AND ping IS DISTINCT FROM $1").bind(p).bind(id).execute(&st.db).await?;
     }
     if let Some(a) = r.approved {
         sqlx::query("UPDATE devices SET approved=$1 WHERE id=$2").bind(a).bind(id).execute(&st.db).await?;
@@ -659,8 +764,14 @@ async fn device_history(State(st): State<AppState>, Path(id): Path<i32>, Query(q
     Ok(Json(json!({"group": unit, "buckets": v})).into_response())
 }
 
+/// Sessions of the last 24 hours (any session still running or ended within that window).
+/// The full history is in the per-device CSV export.
 async fn device_sessions(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
-    let rows = sqlx::query("SELECT start_ts, end_ts FROM presence WHERE device_id=$1 ORDER BY end_ts DESC LIMIT 50")
+    let exists: Option<i32> = sqlx::query_scalar("SELECT id FROM devices WHERE id=$1").bind(id).fetch_optional(&st.db).await?;
+    if exists.is_none() {
+        return Err(AppError(StatusCode::NOT_FOUND, "Device not found".into()));
+    }
+    let rows = sqlx::query("SELECT start_ts, end_ts FROM presence WHERE device_id=$1 AND end_ts > now() - interval '24 hours' ORDER BY end_ts DESC LIMIT 1000")
         .bind(id)
         .fetch_all(&st.db)
         .await?;
@@ -690,12 +801,13 @@ fn magic_packet(mac: &str) -> Option<Vec<u8>> {
     Some(pkt)
 }
 
-async fn wake_device(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
-    let row = sqlx::query("SELECT d.mac, n.cidr FROM devices d LEFT JOIN networks n ON n.id=d.network_id WHERE d.id=$1")
+/// Send a Wake-on-LAN packet to a device; returns (name, MAC).
+async fn send_wol(db: &PgPool, id: i32) -> Result<(String, String), AppError> {
+    let row = sqlx::query("SELECT d.mac, n.cidr, COALESCE(d.alias, d.hostname, d.ip) FROM devices d LEFT JOIN networks n ON n.id=d.network_id WHERE d.id=$1")
         .bind(id)
-        .fetch_optional(&st.db)
+        .fetch_optional(db)
         .await?
-        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "Device not found".into()))?;
+        .ok_or_else(|| not_found("Device not found"))?;
     let mac: Option<String> = row.get(0);
     let mac = mac.ok_or_else(|| bad("Device has no known MAC address"))?;
     let pkt = magic_packet(&mac).ok_or_else(|| bad("Invalid MAC address"))?;
@@ -717,6 +829,12 @@ async fn wake_device(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResu
         return Err(bad("Could not send Wake-on-LAN packet"));
     }
     tracing::info!("WoL sent to {mac} via {targets:?}");
+    Ok((row.get(2), mac))
+}
+
+async fn wake_device(State(st): State<AppState>, Path(id): Path<i32>) -> ApiResult {
+    let (name, mac) = send_wol(&st.db, id).await?;
+    st.log.write("WAKE", &format!("Wake-on-LAN sent to {name} (MAC {mac}), manual"));
     Ok(Json(json!({"ok": true, "mac": mac})).into_response())
 }
 
@@ -867,6 +985,7 @@ async fn get_settings(State(st): State<AppState>) -> ApiResult {
         "retention_days": cfg.retention_days,
         "ping_interval": cfg.ping_interval,
         "ping_fail_threshold": cfg.ping_fail_threshold,
+        "cleanup_unknown_days": cfg.cleanup_unknown_days,
     }))
     .into_response())
 }
@@ -878,6 +997,7 @@ struct SettingsReq {
     retention_days: i64,
     ping_interval: Option<i64>,
     ping_fail_threshold: Option<i64>,
+    cleanup_unknown_days: Option<i64>,
 }
 
 async fn put_settings(State(st): State<AppState>, Json(r): Json<SettingsReq>) -> ApiResult {
@@ -891,15 +1011,20 @@ async fn put_settings(State(st): State<AppState>, Json(r): Json<SettingsReq>) ->
     if !(7..=3650).contains(&r.retention_days) {
         return Err(bad("Retention must be 7–3650 days"));
     }
-    let ping_fail_threshold = r.ping_fail_threshold.unwrap_or(3);
+    let ping_fail_threshold = r.ping_fail_threshold.unwrap_or(before.ping_fail_threshold);
     if !(1..=100).contains(&ping_fail_threshold) {
         return Err(bad("Ping failure threshold must be 1–100"));
     }
-    let ping_interval = r.ping_interval.unwrap_or(30);
+    let ping_interval = r.ping_interval.unwrap_or(before.ping_interval);
     if !(5..=3600).contains(&ping_interval) {
         return Err(bad("Ping interval must be 5–3600 s"));
     }
+    let cleanup_unknown_days = r.cleanup_unknown_days.unwrap_or(before.cleanup_unknown_days);
+    if !valid_setting("cleanup_unknown_days", cleanup_unknown_days) {
+        return Err(bad("Cleanup of unknown devices must be 0 (off) or 1–3650 days"));
+    }
     for (k, v) in [
+        ("cleanup_unknown_days", cleanup_unknown_days),
         ("scan_interval", r.scan_interval),
         ("offline_after_misses", r.offline_after_misses),
         ("retention_days", r.retention_days),
@@ -1085,32 +1210,24 @@ async fn record_scan(pool: &PgPool, log: &EventLog, net_id: i32, hosts: &[Host],
     let mut tx = pool.begin().await.map_err(e)?;
     let db = &mut *tx;
     let mut events: Vec<(&str, String)> = vec![];
+    // one MAC can answer on several IPs (several addresses, proxy ARP): use the first one only,
+    // otherwise every scan would log IP changes back and forth
+    let mut seen = std::collections::HashSet::new();
     for h in hosts {
         // the scanning host itself has no MAC in nmap output -> key by IP
         let key = match &h.mac {
             Some(m) => format!("mac:{m}"),
             None => format!("ip:{}", h.ip),
         };
-        let merged_into: Option<i32> = sqlx::query_scalar("SELECT device_id FROM device_aliases WHERE device_key=$1")
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let old_ip: Option<String> = sqlx::query_scalar("SELECT ip FROM devices WHERE device_key=$1")
             .bind(&key)
             .fetch_optional(&mut *db)
             .await
             .map_err(e)?;
-        let row = if let Some(target) = merged_into {
-            // key was merged into another device (e.g. rotating random MAC) -> update that device
-            sqlx::query(
-                "UPDATE devices SET ip=$2, hostname=COALESCE($3, hostname), network_id=$4, last_seen=$5 WHERE id=$1
-                 RETURNING id, FALSE AS inserted, watch, state_online, COALESCE(alias, hostname, ip)",
-            )
-            .bind(target)
-            .bind(&h.ip)
-            .bind(&h.hostname)
-            .bind(net_id)
-            .bind(now)
-            .fetch_one(&mut *db)
-            .await
-            .map_err(e)?
-        } else {
+        let row = {
             sqlx::query(
             "INSERT INTO devices(device_key, mac, ip, hostname, vendor, network_id, first_seen, last_seen)
              VALUES($1,$2,$3,$4,$5,$6,$7,$7)
@@ -1136,6 +1253,22 @@ async fn record_scan(pool: &PgPool, log: &EventLog, net_id: i32, hosts: &[Host],
         let watch: bool = row.get(2);
         let state_online: Option<bool> = row.get(3);
         let label: String = row.get(4);
+        let ip_changed = old_ip.as_deref().is_some_and(|o| o != h.ip);
+        if inserted || ip_changed {
+            sqlx::query("INSERT INTO ip_history(device_id, ip, ts) VALUES($1,$2,$3)")
+                .bind(dev_id)
+                .bind(&h.ip)
+                .bind(now)
+                .execute(&mut *db)
+                .await
+                .map_err(e)?;
+        }
+        if ip_changed {
+            events.push((
+                "IP_CHANGE",
+                format!("{} changed IP {} → {} (MAC {})", label, old_ip.as_deref().unwrap_or(""), h.ip, h.mac.as_deref().unwrap_or("unknown")),
+            ));
+        }
         if inserted {
             events.push((
                 "NEW",
@@ -1247,6 +1380,17 @@ async fn scanner_loop(st: AppState) {
             let _ = sqlx::query("DELETE FROM scans WHERE ts < now() - make_interval(days => $1)").bind(days as i32).execute(&st.db).await;
             let _ = sqlx::query("DELETE FROM ping_results WHERE ts < now() - make_interval(days => $1)").bind(days as i32).execute(&st.db).await;
             let _ = sqlx::query("DELETE FROM auth_sessions WHERE expires_at < now()").execute(&st.db).await;
+            // keep the newest IP row of every device, older ones follow the retention
+            let _ = sqlx::query(
+                "DELETE FROM ip_history h WHERE h.ts < now() - make_interval(days => $1)
+                 AND h.id <> (SELECT max(id) FROM ip_history x WHERE x.device_id=h.device_id)",
+            )
+            .bind(days as i32)
+            .execute(&st.db)
+            .await;
+            if let Err(e) = cleanup_unknown(&st.db, &st.log, cfg.cleanup_unknown_days).await {
+                tracing::error!("cleanup unknown devices: {e}");
+            }
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(interval as u64)) => {}
@@ -1303,7 +1447,8 @@ async fn pinger_loop(st: AppState) {
                 }
                 let now = Utc::now();
                 let threshold = cfg.ping_fail_threshold;
-                while let Some(Ok((id, rtt))) = set.join_next().await {
+                while let Some(res) = set.join_next().await {
+                    let Ok((id, rtt)) = res else { continue };
                     if let Err(e) = record_ping(&st.db, &st.log, id, rtt, now, threshold).await {
                         tracing::error!("record ping: {e}");
                     }
@@ -1636,7 +1781,6 @@ fn device_csv(st: &Value, sessions: &[(DateTime<Utc>, DateTime<Utc>)]) -> String
         ("hostname", s(&d["hostname"])),
         ("ip", s(&d["ip"])),
         ("mac", s(&d["mac"])),
-        ("merged_macs", d["extra_macs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default()),
         ("vendor", s(&d["vendor"])),
         ("network", s(&d["network"])),
         ("note", s(&d["note"])),
@@ -1767,7 +1911,7 @@ async fn record_ping(db: &PgPool, log: &EventLog, id: i32, rtt: Option<f64>, now
     Ok(())
 }
 
-// ---------------- known / unknown, random MAC, merge ----------------
+// ---------------- known / unknown, random MAC ----------------
 
 /// Locally administered ("random"/private) MAC: bit 1 of the first octet is set -> 2nd hex digit is 2, 6, A or E.
 fn is_random_mac(mac: &str) -> bool {
@@ -1789,95 +1933,6 @@ async fn approve_devices(State(st): State<AppState>, Json(r): Json<ApproveReq>) 
     Ok(Json(json!({"ok": true, "updated": res.rows_affected()})).into_response())
 }
 
-#[derive(Deserialize)]
-struct MergeReq {
-    into: i32,
-}
-
-/// Merge device `id` into device `into`: history, ping data and the MAC move over;
-/// future sightings of the merged MAC are counted for the target device.
-async fn merge_device(State(st): State<AppState>, Path(id): Path<i32>, Json(r): Json<MergeReq>) -> ApiResult {
-    if id == r.into {
-        return Err(bad("Cannot merge a device into itself"));
-    }
-    let mut tx = st.db.begin().await?;
-    let src = sqlx::query("SELECT device_key, COALESCE(alias, hostname, ip), alias, note, approved, watch, ping, first_seen, last_seen, ip, mac FROM devices WHERE id=$1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "Device not found".into()))?;
-    let dst_name: String = sqlx::query_scalar("SELECT COALESCE(alias, hostname, ip) FROM devices WHERE id=$1 FOR UPDATE")
-        .bind(r.into)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AppError(StatusCode::NOT_FOUND, "Target device not found".into()))?;
-    let src_key: String = src.get(0);
-    let src_last: DateTime<Utc> = src.get(8);
-
-    sqlx::query("UPDATE presence SET device_id=$2 WHERE device_id=$1").bind(id).bind(r.into).execute(&mut *tx).await?;
-    sqlx::query("UPDATE ping_results SET device_id=$2 WHERE device_id=$1").bind(id).bind(r.into).execute(&mut *tx).await?;
-    sqlx::query("UPDATE device_aliases SET device_id=$2 WHERE device_id=$1").bind(id).bind(r.into).execute(&mut *tx).await?;
-    sqlx::query(
-        "UPDATE devices SET
-            alias = COALESCE(alias, $2), note = COALESCE(note, $3),
-            approved = approved OR $4, watch = watch OR $5, ping = ping OR $6,
-            first_seen = LEAST(first_seen, $7),
-            ip = CASE WHEN $8 > last_seen THEN $9 ELSE ip END,
-            last_seen = GREATEST(last_seen, $8)
-         WHERE id=$1",
-    )
-    .bind(r.into)
-    .bind(src.get::<Option<String>, _>(2))
-    .bind(src.get::<Option<String>, _>(3))
-    .bind(src.get::<bool, _>(4))
-    .bind(src.get::<bool, _>(5))
-    .bind(src.get::<bool, _>(6))
-    .bind(src.get::<DateTime<Utc>, _>(7))
-    .bind(src_last)
-    .bind(src.get::<String, _>(9))
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM devices WHERE id=$1").bind(id).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO device_aliases(device_key, device_id) VALUES($1,$2) ON CONFLICT (device_key) DO UPDATE SET device_id=EXCLUDED.device_id")
-        .bind(&src_key)
-        .bind(r.into)
-        .execute(&mut *tx)
-        .await?;
-
-    // coalesce overlapping sessions of the target so connected time is not counted twice
-    let merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-        "WITH s AS (
-            SELECT start_ts, end_ts,
-                   MAX(end_ts) OVER (ORDER BY start_ts, end_ts ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_end
-            FROM presence WHERE device_id=$1),
-         g AS (SELECT *, SUM(CASE WHEN prev_end IS NULL OR start_ts > prev_end THEN 1 ELSE 0 END) OVER (ORDER BY start_ts, end_ts) AS grp FROM s)
-         SELECT MIN(start_ts), MAX(end_ts) FROM g GROUP BY grp ORDER BY 1",
-    )
-    .bind(r.into)
-    .fetch_all(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM presence WHERE device_id=$1").bind(r.into).execute(&mut *tx).await?;
-    for (a, b) in &merged {
-        sqlx::query("INSERT INTO presence(device_id, start_ts, end_ts) VALUES($1,$2,$3)")
-            .bind(r.into)
-            .bind(a)
-            .bind(b)
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
-
-    st.log.write(
-        "MERGE",
-        &format!(
-            "Device {} (MAC {}) merged into {}",
-            src.get::<String, _>(1),
-            src.get::<Option<String>, _>(10).unwrap_or_else(|| "unknown".into()),
-            dst_name
-        ),
-    );
-    Ok(Json(json!({"ok": true, "sessions": merged.len()})).into_response())
-}
 
 #[cfg(test)]
 mod tests;

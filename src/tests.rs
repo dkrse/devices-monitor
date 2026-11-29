@@ -513,8 +513,8 @@ async fn new_device_is_logged_once() {
     record_scan(&st.db, &st.log, nid, &h, 195, now + ChDuration::seconds(60), 5).await.unwrap();
     // IP change is not a new device
     record_scan(&st.db, &st.log, nid, &[host("192.168.1.31", Some("AA:BB:CC:00:00:30"))], 195, now + ChDuration::seconds(120), 5).await.unwrap();
-    assert_eq!(kinds(&st.log), vec!["NEW"]);
-    let e = &st.log.read(10, None, None)[0];
+    assert_eq!(kinds(&st.log), vec!["NEW", "IP_CHANGE"], "IP change is logged as IP_CHANGE, not NEW");
+    let e = &st.log.read(10, Some("NEW"), None)[0];
     let msg = e["msg"].as_str().unwrap();
     assert!(msg.contains("AA:BB:CC:00:00:30") && msg.contains("192.168.1.30") && msg.contains("ACME"), "{msg}");
 }
@@ -702,7 +702,7 @@ async fn ping_once_localhost() {
     assert_eq!(ping_once("192.0.2.1").await, None, "TEST-NET-1 must not answer");
 }
 
-// ======================= v4: approval, random MAC + merge, ping down/up =======================
+// ======================= v4: approval, random MAC, ping down/up =======================
 
 #[test]
 fn random_mac_detection() {
@@ -756,96 +756,6 @@ async fn approval_of_devices() {
     assert_eq!(j["unknown"], 2);
     let (s, _, _) = call(&app, "POST", "/api/devices/approve", None, Some(json!({"ids": [a]}))).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn merge_random_mac_duplicate() {
-    setup!(_g, st);
-    let nid = net_id(&st).await;
-    let grace = 195;
-    let t = Utc::now() - ChDuration::hours(5);
-    let phone_old = "DA:00:00:00:00:01"; // random MAC, first period
-    let phone_new = "6E:00:00:00:00:02"; // phone rotated its MAC
-    // old MAC online 10 min, new MAC online 10 min overlapping by 5 min, then 10 min more
-    for m in 0..=10 {
-        record_scan(&st.db, &st.log, nid, &[host("192.168.1.90", Some(phone_old))], grace, t + ChDuration::minutes(m), 5).await.unwrap();
-    }
-    for m in 5..=20 {
-        record_scan(&st.db, &st.log, nid, &[host("192.168.1.91", Some(phone_new))], grace, t + ChDuration::minutes(m), 5).await.unwrap();
-    }
-    let old_id = dev_id_by_mac(&st, phone_old).await;
-    let new_id = dev_id_by_mac(&st, phone_new).await;
-    sqlx::query("INSERT INTO ping_results(device_id, ts, rtt_ms) VALUES($1, now(), 1.5)").bind(old_id).execute(&st.db).await.unwrap();
-
-    let app = build_app(st.clone());
-    let c = login(&app, "admin", "admin").await.unwrap();
-    call(&app, "PUT", &format!("/api/devices/{old_id}"), Some(&c), Some(json!({"alias": "Anna's phone", "note": "iPhone", "approved": true, "watch": true}))).await;
-
-    let (_, r, _) = call(&app, "GET", "/api/devices?period=all", Some(&c), None).await;
-    let d = r["devices"].as_array().unwrap().iter().find(|d| d["id"] == old_id).unwrap().clone();
-    assert_eq!(d["random_mac"], true);
-
-    // invalid merges
-    let (s, _, _) = call(&app, "POST", &format!("/api/devices/{old_id}/merge"), Some(&c), Some(json!({"into": old_id}))).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, _, _) = call(&app, "POST", &format!("/api/devices/{old_id}/merge"), Some(&c), Some(json!({"into": 999999}))).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-    let (s, _, _) = call(&app, "POST", "/api/devices/999999/merge", Some(&c), Some(json!({"into": new_id}))).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-
-    // merge old into new
-    let (s, j, _) = call(&app, "POST", &format!("/api/devices/{old_id}/merge"), Some(&c), Some(json!({"into": new_id}))).await;
-    assert_eq!(s, StatusCode::OK, "{j}");
-    assert_eq!(j["sessions"], 1, "overlapping sessions coalesced into one");
-
-    let (_, r, _) = call(&app, "GET", "/api/devices?period=all", Some(&c), None).await;
-    let devs = r["devices"].as_array().unwrap();
-    assert_eq!(devs.len(), 1);
-    let d = &devs[0];
-    assert_eq!(d["id"], new_id);
-    assert_eq!(d["alias"], "Anna's phone", "alias copied from merged device");
-    assert_eq!(d["note"], "iPhone");
-    assert_eq!(d["approved"], true);
-    assert_eq!(d["watch"], true);
-    assert_eq!(d["extra_macs"], json!([phone_old]));
-    assert!((d["connected_secs"].as_f64().unwrap() - 1200.0).abs() < 1.0, "0..20 min without double counting: {}", d["connected_secs"]);
-    let pings: i64 = sqlx::query_scalar("SELECT count(*) FROM ping_results WHERE device_id=$1").bind(new_id).fetch_one(&st.db).await.unwrap();
-    assert_eq!(pings, 1, "ping data moved");
-    assert_eq!(st.log.read(1, None, None)[0]["kind"], "MERGE");
-
-    // the old MAC shows up again -> counted for the merged device, no NEW event, no new device
-    let news_before = st.log.read(100, Some("NEW"), None).len();
-    record_scan(&st.db, &st.log, nid, &[host("192.168.1.95", Some(phone_old))], grace, Utc::now(), 5).await.unwrap();
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM devices").fetch_one(&st.db).await.unwrap();
-    assert_eq!(n, 1);
-    assert_eq!(st.log.read(100, Some("NEW"), None).len(), news_before);
-    let (ip, mac): (String, String) = sqlx::query_as("SELECT ip, mac FROM devices WHERE id=$1").bind(new_id).fetch_one(&st.db).await.unwrap();
-    assert_eq!(ip, "192.168.1.95");
-    assert_eq!(mac, phone_new, "primary MAC unchanged");
-
-    // deleting the device removes its aliases too
-    call(&app, "DELETE", &format!("/api/devices/{new_id}"), Some(&c), None).await;
-    let a: i64 = sqlx::query_scalar("SELECT count(*) FROM device_aliases").fetch_one(&st.db).await.unwrap();
-    assert_eq!(a, 0);
-}
-
-#[tokio::test]
-async fn merge_chain_moves_aliases() {
-    setup!(_g, st);
-    let nid = net_id(&st).await;
-    let now = Utc::now();
-    for (i, mac) in ["12:00:00:00:00:01", "12:00:00:00:00:02", "12:00:00:00:00:03"].iter().enumerate() {
-        record_scan(&st.db, &st.log, nid, &[host(&format!("192.168.1.{}", 100 + i), Some(mac))], 195, now - ChDuration::minutes(30 - i as i64 * 10), 5).await.unwrap();
-    }
-    let (a, b, c3) = (dev_id_by_mac(&st, "12:00:00:00:00:01").await, dev_id_by_mac(&st, "12:00:00:00:00:02").await, dev_id_by_mac(&st, "12:00:00:00:00:03").await);
-    let app = build_app(st.clone());
-    let c = login(&app, "admin", "admin").await.unwrap();
-    call(&app, "POST", &format!("/api/devices/{a}/merge"), Some(&c), Some(json!({"into": b}))).await;
-    call(&app, "POST", &format!("/api/devices/{b}/merge"), Some(&c), Some(json!({"into": c3}))).await;
-    let aliases: Vec<(String, i32)> = sqlx::query_as("SELECT device_key, device_id FROM device_aliases ORDER BY 1").fetch_all(&st.db).await.unwrap();
-    assert_eq!(aliases, vec![("mac:12:00:00:00:00:01".into(), c3), ("mac:12:00:00:00:00:02".into(), c3)]);
-    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM presence WHERE device_id=$1").bind(c3).fetch_one(&st.db).await.unwrap();
-    assert_eq!(sessions, 3, "non-overlapping sessions stay separate");
 }
 
 #[tokio::test]
@@ -1328,8 +1238,6 @@ async fn missing_device_and_network_return_404() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _, _) = call(&app, "POST", "/api/devices/999999/wake", Some(&c), None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
-    let (s, _, _) = call(&app, "POST", "/api/devices/999999/merge", Some(&c), Some(json!({"into": 999998}))).await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -1609,25 +1517,6 @@ async fn device_csv_export_endpoint() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
 
-#[tokio::test]
-async fn merged_device_stats_include_both_histories() {
-    setup!(_g, st);
-    let a = device_with_history(&st).await;
-    let nid = net_id(&st).await;
-    let t = Utc::now() - ChDuration::hours(30);
-    record_scan(&st.db, &st.log, nid, &[host("192.168.1.82", Some("AA:BB:CC:00:00:82"))], 195, t, 5).await.unwrap();
-    record_scan(&st.db, &st.log, nid, &[host("192.168.1.82", Some("AA:BB:CC:00:00:82"))], 195, t + ChDuration::minutes(2), 5).await.unwrap();
-    let b = dev_id_by_mac(&st, "AA:BB:CC:00:00:82").await;
-    let app = build_app(st);
-    let c = login(&app, "admin", "admin").await.unwrap();
-    let (s, _, _) = call(&app, "POST", &format!("/api/devices/{b}/merge"), Some(&c), Some(json!({"into": a}))).await;
-    assert_eq!(s, StatusCode::OK);
-    let (_, j, _) = call(&app, "GET", &format!("/api/devices/{a}/stats"), Some(&c), None).await;
-    assert_eq!(j["sessions"]["count"], 4);
-    assert!(approx(&j["periods"]["all"]["secs"], 212.0 * 60.0), "{}", j["periods"]["all"]);
-    assert_eq!(j["device"]["extra_macs"], json!(["AA:BB:CC:00:00:82"]));
-}
-
 #[test]
 fn device_csv_handles_missing_values() {
     let st = json!({"device": {"ip": "10.0.0.1"}, "periods": {}, "sessions": {}, "days_30": {}, "by_hour": [], "by_weekday": [], "ping_30d": {}});
@@ -1647,4 +1536,1138 @@ async fn scan_interval_minimum_is_10_seconds() {
     assert_eq!(call(&app, "PUT", "/api/settings", Some(&c), Some(body(10))).await.0, StatusCode::OK);
     let (_, j, _) = call(&app, "GET", "/api/settings", Some(&c), None).await;
     assert_eq!(j["scan_interval"], 10);
+}
+
+// ======================= v0.11: recent sessions limited to 24 h, merge removed =======================
+
+#[tokio::test]
+async fn recent_sessions_only_last_24h_but_csv_has_all() {
+    setup!(_g, st);
+    let id = device_with_history(&st).await; // sessions 240 h, 50 h and 5 h ago
+    let now = Utc::now();
+    // a session that started 30 h ago and ended 23 h ago overlaps the window -> shown
+    sqlx::query("INSERT INTO presence(device_id,start_ts,end_ts) VALUES($1,$2,$3)")
+        .bind(id).bind(now - ChDuration::hours(30)).bind(now - ChDuration::hours(23)).execute(&st.db).await.unwrap();
+    // ended 25 h ago -> not shown
+    sqlx::query("INSERT INTO presence(device_id,start_ts,end_ts) VALUES($1,$2,$3)")
+        .bind(id).bind(now - ChDuration::hours(26)).bind(now - ChDuration::hours(25)).execute(&st.db).await.unwrap();
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+
+    let (s, ss, _) = call(&app, "GET", &format!("/api/devices/{id}/sessions"), Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let ss = ss.as_array().unwrap();
+    assert_eq!(ss.len(), 2, "only sessions ending within 24 h: {ss:?}");
+    let ends: Vec<DateTime<Utc>> = ss.iter().map(|x| serde_json::from_value(x["end"].clone()).unwrap()).collect();
+    assert!(ends.iter().all(|e| *e > now - ChDuration::hours(24)));
+    assert!(ends[0] >= ends[1], "newest first");
+
+    let (_, _, body) = get_raw(&app, &format!("/api/devices/{id}/export.csv"), Some(&c)).await;
+    let n = body.lines().filter(|l| l.starts_with("\"session\",")).count();
+    assert_eq!(n, 5, "CSV contains the full session history");
+}
+
+#[tokio::test]
+async fn recent_sessions_empty_and_unknown_device() {
+    setup!(_g, st);
+    let id = device_with_history(&st).await;
+    sqlx::query("DELETE FROM presence WHERE device_id=$1 AND end_ts > now() - interval '24 hours'").bind(id).execute(&st.db).await.unwrap();
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, ss, _) = call(&app, "GET", &format!("/api/devices/{id}/sessions"), Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ss, json!([]));
+    let (s, _, _) = call(&app, "GET", "/api/devices/999999/sessions", Some(&c), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&app, "GET", &format!("/api/devices/{id}/sessions"), None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn merge_is_gone_and_each_mac_is_its_own_device() {
+    setup!(_g, st);
+    let nid = net_id(&st).await;
+    let now = Utc::now();
+    record_scan(&st.db, &st.log, nid, &[host("192.168.1.90", Some("AA:BB:CC:00:00:90")), host("192.168.1.91", Some("AA:BB:CC:00:00:91"))], 195, now, 5).await.unwrap();
+    let a = dev_id_by_mac(&st, "AA:BB:CC:00:00:90").await;
+    let b = dev_id_by_mac(&st, "AA:BB:CC:00:00:91").await;
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, _, _) = call(&app, "POST", &format!("/api/devices/{a}/merge"), Some(&c), Some(json!({"into": b}))).await;
+    assert!(s == StatusCode::NOT_FOUND || s == StatusCode::METHOD_NOT_ALLOWED, "merge endpoint removed, got {s}");
+    let t: Option<String> = sqlx::query_scalar("SELECT to_regclass('device_aliases')::text").fetch_one(&st.db).await.unwrap();
+    assert!(t.is_none(), "device_aliases table dropped");
+    let (_, r, _) = call(&app, "GET", "/api/devices?period=all", Some(&c), None).await;
+    let devs = r["devices"].as_array().unwrap();
+    assert_eq!(devs.len(), 2);
+    assert!(devs.iter().all(|d| d.get("extra_macs").is_none()));
+}
+
+// ======================= v0.12: cleanup, IP history, backup, health, scheduled wake =======================
+
+async fn scan_at(st: &AppState, hosts: &[Host], t: DateTime<Utc>) {
+    let nid = net_id(st).await;
+    record_scan(&st.db, &st.log, nid, hosts, 195, t, 5).await.unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_removes_only_old_unknown_devices() {
+    setup!(_g, st);
+    let now = Utc::now();
+    let old = now - ChDuration::days(40);
+    let macs = ["AA:00:00:00:00:01", "AA:00:00:00:00:02", "AA:00:00:00:00:03", "AA:00:00:00:00:04", "AA:00:00:00:00:05", "AA:00:00:00:00:06"];
+    for (i, m) in macs.iter().enumerate() {
+        scan_at(&st, &[host(&format!("192.168.1.{}", 100 + i), Some(m))], old).await;
+    }
+    let id = |i: usize| dev_id_by_mac(&st, macs[i]);
+    sqlx::query("UPDATE devices SET approved=TRUE WHERE id=$1").bind(id(1).await).execute(&st.db).await.unwrap();
+    sqlx::query("UPDATE devices SET watch=TRUE WHERE id=$1").bind(id(2).await).execute(&st.db).await.unwrap();
+    sqlx::query("UPDATE devices SET ping=TRUE WHERE id=$1").bind(id(3).await).execute(&st.db).await.unwrap();
+    sqlx::query("INSERT INTO wake_schedules(device_id, time_of_day, days) VALUES($1,'07:00',1)").bind(id(4).await).execute(&st.db).await.unwrap();
+    sqlx::query("UPDATE devices SET last_seen=$2 WHERE id=$1").bind(id(5).await).bind(now - ChDuration::days(5)).execute(&st.db).await.unwrap();
+
+    assert_eq!(cleanup_unknown(&st.db, &st.log, 0).await.unwrap(), 0, "0 = off");
+    assert_eq!(cleanup_unknown(&st.db, &st.log, 30).await.unwrap(), 1);
+    let left: Vec<String> = sqlx::query_scalar("SELECT mac FROM devices ORDER BY mac").fetch_all(&st.db).await.unwrap();
+    assert_eq!(left, macs[1..].to_vec(), "only the old unknown device without flags is removed");
+    let e = &st.log.read(1, Some("SYSTEM"), None)[0];
+    assert!(e["msg"].as_str().unwrap().contains("removed 1 unknown device") && e["msg"].as_str().unwrap().contains(macs[0]), "{e}");
+    assert_eq!(cleanup_unknown(&st.db, &st.log, 30).await.unwrap(), 0, "nothing left to remove");
+}
+
+#[tokio::test]
+async fn cleanup_setting_is_validated() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let base = json!({"scan_interval": 60, "offline_after_misses": 3, "retention_days": 365});
+    let (_, s0, _) = call(&app, "GET", "/api/settings", Some(&c), None).await;
+    assert_eq!(s0["cleanup_unknown_days"], 0, "off by default");
+    for (v, ok) in [(-1, false), (0, true), (1, true), (3650, true), (3651, false)] {
+        let mut b = base.clone();
+        b["cleanup_unknown_days"] = json!(v);
+        let (s, _, _) = call(&app, "PUT", "/api/settings", Some(&c), Some(b)).await;
+        assert_eq!(s == StatusCode::OK, ok, "value {v}");
+    }
+    let mut b = base.clone();
+    b["cleanup_unknown_days"] = json!(30);
+    call(&app, "PUT", "/api/settings", Some(&c), Some(b)).await;
+    // older clients without the field keep the stored value
+    call(&app, "PUT", "/api/settings", Some(&c), Some(base)).await;
+    let (_, s1, _) = call(&app, "GET", "/api/settings", Some(&c), None).await;
+    assert_eq!(s1["cleanup_unknown_days"], 30);
+}
+
+#[tokio::test]
+async fn bulk_delete_devices() {
+    setup!(_g, st);
+    scan_at(&st, &[host("192.168.1.10", Some("AA:00:00:00:00:10")), host("192.168.1.11", Some("AA:00:00:00:00:11")), host("192.168.1.12", Some("AA:00:00:00:00:12"))], Utc::now()).await;
+    let a = dev_id_by_mac(&st, "AA:00:00:00:00:10").await;
+    let b = dev_id_by_mac(&st, "AA:00:00:00:00:11").await;
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, j, _) = call(&app, "POST", "/api/devices/delete", Some(&c), Some(json!({"ids": [a, b, 999999]}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(j["deleted"], 2);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM devices").fetch_one(&st.db).await.unwrap();
+    assert_eq!(n, 1);
+    let p: i64 = sqlx::query_scalar("SELECT count(*) FROM presence WHERE device_id = ANY($1)").bind(vec![a, b]).fetch_one(&st.db).await.unwrap();
+    assert_eq!(p, 0, "history deleted too");
+    let (s, _, _) = call(&app, "POST", "/api/devices/delete", Some(&c), Some(json!({"ids": []}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(&app, "POST", "/api/devices/delete", None, Some(json!({"ids": [1]}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn ip_history_and_change_event() {
+    setup!(_g, st);
+    let t0 = Utc::now() - ChDuration::hours(2);
+    let m1 = "AA:00:00:00:00:21";
+    let m2 = "AA:00:00:00:00:22";
+    scan_at(&st, &[host("192.168.1.50", Some(m1))], t0).await;
+    scan_at(&st, &[host("192.168.1.50", Some(m1))], t0 + ChDuration::minutes(1)).await;
+    assert!(!kinds(&st.log).contains(&"IP_CHANGE".to_string()), "same IP -> no event");
+    scan_at(&st, &[host("192.168.1.51", Some(m1))], t0 + ChDuration::minutes(2)).await;
+    // another device later gets the old address
+    scan_at(&st, &[host("192.168.1.50", Some(m2))], t0 + ChDuration::minutes(3)).await;
+    let ev = st.log.read(10, Some("IP_CHANGE"), None);
+    assert_eq!(ev.len(), 1);
+    assert!(ev[0]["msg"].as_str().unwrap().contains("192.168.1.50 → 192.168.1.51"), "{}", ev[0]);
+
+    let a = dev_id_by_mac(&st, m1).await;
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, ips, _) = call(&app, "GET", &format!("/api/devices/{a}/ips"), Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let ips = ips.as_array().unwrap();
+    assert_eq!(ips.len(), 2);
+    assert_eq!(ips[0]["ip"], "192.168.1.51", "newest first");
+    assert_eq!(ips[1]["ip"], "192.168.1.50");
+    assert_eq!(ips[0]["also_used_by"], json!([]));
+    assert!(ips[1]["also_used_by"][0].as_str().unwrap().contains(m2), "{}", ips[1]);
+    let (s, _, _) = call(&app, "GET", "/api/devices/999999/ips", Some(&c), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn ip_conflict_flag() {
+    setup!(_g, st);
+    let now = Utc::now();
+    // two MACs with the same IP in one scan (e.g. spoofing or a misconfigured static IP)
+    scan_at(&st, &[host("192.168.1.60", Some("AA:00:00:00:00:31")), host("192.168.1.60", Some("AA:00:00:00:00:32")), host("192.168.1.61", Some("AA:00:00:00:00:33"))], now).await;
+    // IP handed over between scans (normal DHCP) is not a conflict
+    scan_at(&st, &[host("192.168.1.70", Some("AA:00:00:00:00:34"))], now - ChDuration::seconds(60)).await;
+    scan_at(&st, &[host("192.168.1.70", Some("AA:00:00:00:00:35"))], now).await;
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (_, r, _) = call(&app, "GET", "/api/devices?period=all", Some(&c), None).await;
+    let flag = |mac: &str| r["devices"].as_array().unwrap().iter().find(|d| d["mac"] == mac).unwrap()["ip_conflict"].as_bool().unwrap();
+    assert!(flag("AA:00:00:00:00:31") && flag("AA:00:00:00:00:32"));
+    assert!(!flag("AA:00:00:00:00:33"));
+    assert!(!flag("AA:00:00:00:00:34") && !flag("AA:00:00:00:00:35"));
+}
+
+#[tokio::test]
+async fn backup_and_restore_roundtrip() {
+    setup!(_g, st);
+    let now = Utc::now();
+    scan_at(&st, &[host("192.168.1.80", Some("AA:00:00:00:00:41")), host("192.168.1.81", Some("AA:00:00:00:00:42"))], now).await;
+    let a = dev_id_by_mac(&st, "AA:00:00:00:00:41").await;
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    call(&app, "PUT", &format!("/api/devices/{a}"), Some(&c), Some(json!({"alias": "NAS", "note": "rack", "approved": true, "watch": true}))).await;
+    call(&app, "POST", "/api/networks", Some(&c), Some(json!({"name": "IoT", "cidr": "10.9.0.0/24"}))).await;
+    call(&app, "PUT", "/api/settings", Some(&c), Some(json!({"scan_interval": 120, "offline_after_misses": 3, "retention_days": 365, "cleanup_unknown_days": 14}))).await;
+    let (s, _, _) = call(&app, "POST", &format!("/api/devices/{a}/wake-schedules"), Some(&c), Some(json!({"time": "07:30", "days": [1, 2, 3, 4, 5]}))).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, h, body) = get_raw(&app, "/api/backup", Some(&c)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h[header::CONTENT_DISPOSITION].to_str().unwrap().contains("devices-monitor-backup-"));
+    let bk: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(bk["app"], "devices-monitor");
+    assert_eq!(bk["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(bk["settings"]["scan_interval"], 120);
+    assert_eq!(bk["wake_schedules"][0]["days"], json!([1, 2, 3, 4, 5]));
+    assert!(!body.contains("password"), "no credentials in the backup");
+    let (s, _, _) = get_raw(&app, "/api/backup", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // lose everything: names, schedules, the IoT network, one device, settings
+    sqlx::query("UPDATE devices SET alias=NULL, note=NULL, approved=FALSE, watch=FALSE").execute(&st.db).await.unwrap();
+    sqlx::query("DELETE FROM devices WHERE mac='AA:00:00:00:00:42'").execute(&st.db).await.unwrap();
+    sqlx::query("DELETE FROM networks WHERE cidr='10.9.0.0/24'").execute(&st.db).await.unwrap();
+    sqlx::query("UPDATE settings SET value='60' WHERE key='scan_interval'").execute(&st.db).await.unwrap();
+    let hist_before: i64 = sqlx::query_scalar("SELECT count(*) FROM presence WHERE device_id=$1").bind(a).fetch_one(&st.db).await.unwrap();
+
+    let mut bk2 = bk.clone();
+    bk2["settings"]["retention_days"] = json!(1); // invalid -> skipped
+    let (s, r, _) = call(&app, "POST", "/api/restore", Some(&c), Some(bk2.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["devices_new"], 1);
+    assert_eq!(r["devices_updated"], 1);
+    assert_eq!(r["wake_schedules"], 1);
+    assert_eq!(r["skipped"], json!(["setting retention_days"]));
+    let (_, d, _) = call(&app, "GET", "/api/devices?period=all", Some(&c), None).await;
+    let nas = d["devices"].as_array().unwrap().iter().find(|x| x["id"] == a).unwrap().clone();
+    assert_eq!((nas["alias"].as_str(), nas["note"].as_str(), nas["approved"].as_bool(), nas["watch"].as_bool()), (Some("NAS"), Some("rack"), Some(true), Some(true)));
+    assert_eq!(nas["wake_scheduled"], true);
+    assert_eq!(d["devices"].as_array().unwrap().len(), 2, "deleted device re-created");
+    let hist_after: i64 = sqlx::query_scalar("SELECT count(*) FROM presence WHERE device_id=$1").bind(a).fetch_one(&st.db).await.unwrap();
+    assert_eq!(hist_before, hist_after, "history is kept");
+    let (_, set, _) = call(&app, "GET", "/api/settings", Some(&c), None).await;
+    assert_eq!((set["scan_interval"].as_i64(), set["cleanup_unknown_days"].as_i64(), set["retention_days"].as_i64()), (Some(120), Some(14), Some(365)));
+    let nets: i64 = sqlx::query_scalar("SELECT count(*) FROM networks WHERE cidr='10.9.0.0/24' AND name='IoT'").fetch_one(&st.db).await.unwrap();
+    assert_eq!(nets, 1);
+
+    // restoring twice does not duplicate the wake schedules
+    call(&app, "POST", "/api/restore", Some(&c), Some(bk2)).await;
+    let ws: i64 = sqlx::query_scalar("SELECT count(*) FROM wake_schedules").fetch_one(&st.db).await.unwrap();
+    assert_eq!(ws, 1);
+    assert!(st.log.read(1, Some("SYSTEM"), None)[0]["msg"].as_str().unwrap().starts_with("Backup restored"));
+
+    // invalid files
+    for bad_body in [json!({"devices": []}), json!({"app": "other"}), json!([1, 2])] {
+        let (s, _, _) = call(&app, "POST", "/api/restore", Some(&c), Some(bad_body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+    let (s, _, _) = call(&app, "POST", "/api/restore", None, Some(bk)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn health_endpoint_and_scan_watchdog() {
+    setup!(_g, st);
+    let app = build_app(st.clone());
+    // public, no login needed
+    let (s, h, _) = call(&app, "GET", "/api/health", None, None).await;
+    assert_eq!(s, StatusCode::OK, "{h}");
+    assert_eq!(h["status"], "ok");
+    assert_eq!(h["db"], true);
+    assert_eq!(h["version"], env!("CARGO_PKG_VERSION"));
+
+    let now = Utc::now();
+    let limit = stale_after_secs(60);
+    assert_eq!(limit, 480);
+    // right after start without any scan: not stalled yet
+    assert!(health_status(&st, now).await.0);
+    // nothing scanned long after the start -> stalled
+    let later = now + ChDuration::seconds(limit + 10);
+    let (ok, v) = health_status(&st, later).await;
+    assert!(!ok);
+    assert_eq!(v["scanning"], "stalled");
+    assert!(!check_scan_health(&st, later).await);
+    assert!(!check_scan_health(&st, later).await);
+    let stalled: Vec<_> = st.log.read(50, Some("SYSTEM"), Some("stalled"));
+    assert_eq!(stalled.len(), 1, "logged once");
+    // a fresh scan -> resumed
+    scan_at(&st, &[host("192.168.1.90", Some("AA:00:00:00:00:51"))], later).await;
+    assert!(check_scan_health(&st, later).await);
+    assert_eq!(st.log.read(50, Some("SYSTEM"), Some("Scanning resumed")).len(), 1);
+    // no enabled network -> nothing to scan, not a problem
+    sqlx::query("UPDATE networks SET enabled=FALSE").execute(&st.db).await.unwrap();
+    let (ok, v) = health_status(&st, later + ChDuration::days(1)).await;
+    assert!(ok, "{v}");
+    assert_eq!(v["scanning"], "no enabled network");
+}
+
+fn sched(once: Option<DateTime<Utc>>, time: Option<&str>, days: i32, created: DateTime<Utc>) -> WakeSched {
+    WakeSched { once_at: once, time_of_day: time.map(String::from), days, enabled: true, last_run: None, created_at: created }
+}
+
+#[test]
+fn wake_schedule_parsing() {
+    let fut = Utc::now() + ChDuration::hours(1);
+    assert_eq!(parse_schedule(Some(fut), None, &[], true).unwrap(), (Some(fut), None, 0));
+    assert!(parse_schedule(Some(Utc::now() - ChDuration::minutes(1)), None, &[], true).is_err(), "past");
+    assert!(parse_schedule(Some(Utc::now() - ChDuration::minutes(1)), None, &[], false).is_ok(), "past allowed for restore");
+    assert!(parse_schedule(Some(Utc::now() + ChDuration::days(2000)), None, &[], true).is_err(), "too far");
+    assert_eq!(parse_schedule(None, Some("7:05"), &[1, 7], true).unwrap(), (None, Some("07:05".into()), 0b1000001));
+    assert_eq!(parse_schedule(None, Some(" 23:59 "), &[1, 2, 3, 4, 5, 6, 7], true).unwrap().2, 127);
+    for t in ["24:00", "12:60", "ab", "12"] {
+        assert!(parse_schedule(None, Some(t), &[1], true).is_err(), "{t}");
+    }
+    assert!(parse_schedule(None, Some("07:00"), &[], true).is_err(), "no days");
+    assert!(parse_schedule(None, Some("07:00"), &[0], true).is_err());
+    assert!(parse_schedule(None, Some("07:00"), &[8], true).is_err());
+    assert!(parse_schedule(Some(fut), Some("07:00"), &[1], true).is_err(), "both");
+    assert!(parse_schedule(None, None, &[], true).is_err(), "none");
+    assert!(parse_schedule(None, Some("  "), &[1], true).is_err(), "blank time");
+    assert_eq!(days_list(0b1000001), vec![1, 7]);
+}
+
+#[test]
+fn wake_schedule_occurrences() {
+    use chrono::{FixedOffset, TimeZone};
+    let tz = FixedOffset::east_opt(3600).unwrap(); // CET
+    // Wednesday 2026-12-02 07:35 local
+    let now = tz.with_ymd_and_hms(2026, 12, 2, 7, 35, 0).unwrap();
+    let created = tz.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap().with_timezone(&Utc);
+    let at = |d, h, m| tz.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap().with_timezone(&Utc);
+
+    // weekdays at 07:30 -> today's occurrence is due (5 min late), next is tomorrow
+    let s = sched(None, Some("07:30"), 0b0011111, created);
+    assert_eq!(last_occurrence(&s, &now), Some(at(2, 7, 30)));
+    assert_eq!(due_occurrence(&s, &now), Some(at(2, 7, 30)));
+    assert_eq!(next_occurrence(&s, &now), Some(at(3, 7, 30)));
+    // already executed -> not due again
+    let done = WakeSched { last_run: Some(at(2, 7, 30) + ChDuration::seconds(5)), ..s.clone() };
+    assert_eq!(due_occurrence(&done, &now), None);
+    // more than 10 minutes late (app was down) -> skipped
+    let late = tz.with_ymd_and_hms(2026, 12, 2, 7, 41, 0).unwrap();
+    assert_eq!(due_occurrence(&s, &late), None);
+    // created after today's time -> first run is the next one
+    let fresh = sched(None, Some("07:30"), 0b0011111, at(2, 7, 32));
+    assert_eq!(due_occurrence(&fresh, &now), None);
+    // weekend only: last was Sunday, next Saturday
+    let we = sched(None, Some("09:00"), 0b1100000, created);
+    assert_eq!(last_occurrence(&we, &now), Some(tz.with_ymd_and_hms(2026, 11, 29, 9, 0, 0).unwrap().with_timezone(&Utc)));
+    assert_eq!(next_occurrence(&we, &now), Some(at(5, 9, 0)));
+    assert_eq!(due_occurrence(&we, &now), None);
+    // later today
+    let eve = sched(None, Some("20:00"), 0b0000100, created);
+    assert_eq!(next_occurrence(&eve, &now), Some(at(2, 20, 0)));
+    // the same weekday next week when today's time passed
+    let wed = sched(None, Some("07:00"), 0b0000100, created);
+    assert_eq!(next_occurrence(&wed, &now), Some(at(9, 7, 0)));
+    // disabled -> nothing
+    assert_eq!(next_occurrence(&WakeSched { enabled: false, ..s.clone() }, &now), None);
+    assert_eq!(due_occurrence(&WakeSched { enabled: false, ..s }, &now), None);
+
+    // once
+    let o = sched(Some(at(2, 7, 34)), None, 0, created);
+    assert_eq!(due_occurrence(&o, &now), Some(at(2, 7, 34)));
+    assert_eq!(next_occurrence(&o, &now), None);
+    let o2 = sched(Some(at(2, 8, 0)), None, 0, created);
+    assert_eq!(due_occurrence(&o2, &now), None);
+    assert_eq!(next_occurrence(&o2, &now), Some(at(2, 8, 0)));
+    let ran = WakeSched { last_run: Some(at(2, 7, 34)), ..o };
+    assert_eq!(due_occurrence(&ran, &now), None);
+}
+
+#[tokio::test]
+async fn wake_schedule_api() {
+    setup!(_g, st);
+    scan_at(&st, &[host("192.168.1.95", Some("AA:BB:CC:DD:EE:01")), host("192.168.1.96", None)], Utc::now()).await;
+    let a = dev_id_by_mac(&st, "AA:BB:CC:DD:EE:01").await;
+    let nomac: i32 = sqlx::query_scalar("SELECT id FROM devices WHERE mac IS NULL").fetch_one(&st.db).await.unwrap();
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let url = format!("/api/devices/{a}/wake-schedules");
+
+    let at = Utc::now() + ChDuration::hours(3);
+    let (s, w1, _) = call(&app, "POST", &url, Some(&c), Some(json!({"once_at": at}))).await;
+    assert_eq!(s, StatusCode::OK, "{w1}");
+    assert_eq!(w1["kind"], "once");
+    assert_eq!(w1["enabled"], true);
+    let next: DateTime<Utc> = serde_json::from_value(w1["next_run"].clone()).unwrap();
+    assert!((next - at).num_milliseconds().abs() < 1000);
+    let (s, w2, _) = call(&app, "POST", &url, Some(&c), Some(json!({"time": "06:45", "days": [6, 7]}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!((w2["kind"].as_str(), w2["time"].as_str(), w2["days"].clone()), (Some("weekly"), Some("06:45"), json!([6, 7])));
+    assert!(w2["next_run"].is_string());
+
+    for body in [json!({"once_at": Utc::now() - ChDuration::minutes(5)}), json!({"time": "25:00", "days": [1]}), json!({"time": "07:00", "days": []}), json!({}), json!({"once_at": at, "time": "07:00", "days": [1]})] {
+        let (s, _, _) = call(&app, "POST", &url, Some(&c), Some(body.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (s, _, _) = call(&app, "POST", &format!("/api/devices/{nomac}/wake-schedules"), Some(&c), Some(json!({"time": "07:00", "days": [1]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "no MAC -> no WoL");
+    let (s, _, _) = call(&app, "POST", "/api/devices/999999/wake-schedules", Some(&c), Some(json!({"time": "07:00", "days": [1]}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&app, "GET", "/api/devices/999999/wake-schedules", Some(&c), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&app, "GET", &url, None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (_, list, _) = call(&app, "GET", &url, Some(&c), None).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let (_, devs, _) = call(&app, "GET", "/api/devices?period=all", Some(&c), None).await;
+    let flag = |id: i32| devs["devices"].as_array().unwrap().iter().find(|d| d["id"] == id).unwrap()["wake_scheduled"].as_bool().unwrap();
+    assert!(flag(a) && !flag(nomac));
+
+    // toggle
+    let id2 = w2["id"].as_i64().unwrap();
+    let (s, w, _) = call(&app, "PUT", &format!("/api/wake-schedules/{id2}"), Some(&c), Some(json!({"enabled": false}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(w["enabled"], false);
+    assert!(w["next_run"].is_null());
+    let (s, _, _) = call(&app, "PUT", &format!("/api/wake-schedules/{id2}"), Some(&c), Some(json!({"enabled": true}))).await;
+    assert_eq!(s, StatusCode::OK);
+    // a one-time wake in the past cannot be re-enabled
+    let id1 = w1["id"].as_i64().unwrap();
+    sqlx::query("UPDATE wake_schedules SET once_at=now() - interval '1 hour', enabled=FALSE WHERE id=$1").bind(id1 as i32).execute(&st.db).await.unwrap();
+    let (s, _, _) = call(&app, "PUT", &format!("/api/wake-schedules/{id1}"), Some(&c), Some(json!({"enabled": true}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(&app, "PUT", "/api/wake-schedules/999999", Some(&c), Some(json!({"enabled": true}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // delete
+    let (s, _, _) = call(&app, "DELETE", &format!("/api/wake-schedules/{id1}"), Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = call(&app, "DELETE", &format!("/api/wake-schedules/{id1}"), Some(&c), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // limit of 20 per device
+    for i in 0..19 {
+        let (s, _, _) = call(&app, "POST", &url, Some(&c), Some(json!({"time": format!("05:{i:02}"), "days": [1]}))).await;
+        assert_eq!(s, StatusCode::OK, "#{i}");
+    }
+    let (s, _, _) = call(&app, "POST", &url, Some(&c), Some(json!({"time": "06:00", "days": [1]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "21st schedule");
+
+    // deleting the device removes its schedules
+    call(&app, "DELETE", &format!("/api/devices/{a}"), Some(&c), None).await;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM wake_schedules").fetch_one(&st.db).await.unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn scheduler_runs_due_wakes_once() {
+    setup!(_g, st);
+    scan_at(&st, &[host("192.168.1.97", Some("AA:BB:CC:DD:EE:02"))], Utc::now()).await;
+    let a = dev_id_by_mac(&st, "AA:BB:CC:DD:EE:02").await;
+    sqlx::query("UPDATE devices SET alias='Desktop' WHERE id=$1").bind(a).execute(&st.db).await.unwrap();
+    // the DB stores microseconds
+    let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 6);
+    let ins = |once: Option<DateTime<Utc>>, time: Option<String>, days: i32| {
+        let db = st.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i32>("INSERT INTO wake_schedules(device_id, once_at, time_of_day, days, created_at) VALUES($1,$2,$3,$4,$5) RETURNING id")
+                .bind(a).bind(once).bind(time).bind(days).bind(now - ChDuration::days(30))
+                .fetch_one(&db).await.unwrap()
+        }
+    };
+    let due_once = ins(Some(now - ChDuration::minutes(1)), None, 0).await;
+    let missed_once = ins(Some(now - ChDuration::hours(2)), None, 0).await;
+    let future_once = ins(Some(now + ChDuration::hours(2)), None, 0).await;
+    // weekly every day, 2 minutes ago (UTC = Local in the test container)
+    let t = (now - ChDuration::minutes(2)).with_timezone(&chrono::Local).format("%H:%M").to_string();
+    let weekly = ins(None, Some(t), 127).await;
+
+    let n = run_due_wakes(&st, &now.with_timezone(&chrono::Local)).await.unwrap();
+    assert_eq!(n, 2, "the due one-time wake and the weekly one");
+    let row = |id: i32| {
+        let db = st.db.clone();
+        async move { sqlx::query_as::<_, (bool, Option<DateTime<Utc>>)>("SELECT enabled, last_run FROM wake_schedules WHERE id=$1").bind(id).fetch_one(&db).await.unwrap() }
+    };
+    assert_eq!(row(due_once).await, (false, Some(now)), "one-time wake disabled after running");
+    assert_eq!(row(missed_once).await, (false, None), "missed one-time wake switched off without sending");
+    assert_eq!(row(future_once).await, (true, None));
+    assert_eq!(row(weekly).await, (true, Some(now)), "weekly stays enabled");
+    let ev = st.log.read(10, Some("WAKE"), None);
+    assert_eq!(ev.len(), 2);
+    assert!(ev.iter().all(|e| e["msg"].as_str().unwrap().contains("Scheduled wake") && e["msg"].as_str().unwrap().contains("Desktop")), "{ev:?}");
+
+    // a second pass a few seconds later does nothing
+    assert_eq!(run_due_wakes(&st, &(now + ChDuration::seconds(15)).with_timezone(&chrono::Local)).await.unwrap(), 0);
+    assert_eq!(st.log.read(10, Some("WAKE"), None).len(), 2);
+
+    // failure (MAC removed) is logged, not retried
+    let w2 = ins(Some(now + ChDuration::seconds(30)), None, 0).await;
+    sqlx::query("UPDATE devices SET mac=NULL WHERE id=$1").bind(a).execute(&st.db).await.unwrap();
+    assert_eq!(run_due_wakes(&st, &(now + ChDuration::seconds(40)).with_timezone(&chrono::Local)).await.unwrap(), 1);
+    assert!(st.log.read(1, Some("WAKE"), None)[0]["msg"].as_str().unwrap().contains("failed"));
+    assert_eq!(row(w2).await.0, false);
+}
+
+#[tokio::test]
+async fn manual_wake_is_logged() {
+    setup!(_g, st);
+    scan_at(&st, &[host("192.168.1.98", Some("AA:BB:CC:DD:EE:03"))], Utc::now()).await;
+    let a = dev_id_by_mac(&st, "AA:BB:CC:DD:EE:03").await;
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, _, _) = call(&app, "POST", &format!("/api/devices/{a}/wake"), Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let e = &st.log.read(1, Some("WAKE"), None)[0];
+    assert!(e["msg"].as_str().unwrap().contains("AA:BB:CC:DD:EE:03") && e["msg"].as_str().unwrap().contains("manual"));
+}
+
+// ======================= v0.15: automatic backup – ZIP archive, frequency, directory, history period =======================
+
+fn temp_dir() -> std::path::PathBuf {
+    let n: u64 = rand::random();
+    std::env::temp_dir().join(format!("devices-monitor-backups-{n}"))
+}
+
+fn cfg(freq: &str, dir: Option<&std::path::Path>, history_days: i64) -> BackupCfg {
+    BackupCfg { frequency: freq.into(), custom_dir: dir.map(|d| d.display().to_string()), history_days }
+}
+
+fn files_in(dir: &std::path::Path) -> Vec<String> {
+    let mut f: Vec<String> = std::fs::read_dir(dir).map(|r| r.map(|e| e.unwrap().file_name().into_string().unwrap()).collect()).unwrap_or_default();
+    f.sort();
+    f
+}
+
+fn nd(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap()
+}
+
+/// all files of a ZIP archive
+fn unzip(bytes: &[u8]) -> std::collections::BTreeMap<String, String> {
+    use std::io::Read;
+    let mut ar = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    (0..ar.len())
+        .map(|i| {
+            let mut f = ar.by_index(i).unwrap();
+            let mut s = String::new();
+            f.read_to_string(&mut s).unwrap();
+            (f.name().to_string(), s)
+        })
+        .collect()
+}
+
+fn make_zip(files: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (n, d) in files {
+        w.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(d.as_bytes()).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+async fn post_zip(app: &Router, uri: &str, cookie: &str, body: Vec<u8>) -> (StatusCode, Value) {
+    let req = HttpRequest::builder().method("POST").uri(uri).header(header::COOKIE, cookie).header(header::CONTENT_TYPE, "application/zip").body(Body::from(body)).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let s = res.status();
+    let b = res.into_body().collect().await.unwrap().to_bytes();
+    (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+async fn get_bytes(app: &Router, uri: &str, cookie: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let req = HttpRequest::builder().uri(uri).header(header::COOKIE, cookie).body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let (s, h) = (res.status(), res.headers().clone());
+    (s, h, res.into_body().collect().await.unwrap().to_bytes().to_vec())
+}
+
+/// a device with sessions 40 days, 10 days and 2 hours ago, pings, IP history, scans and log lines
+async fn device_with_long_history(st: &AppState) -> i32 {
+    let now = Utc::now();
+    let mac = "AA:00:00:00:02:00";
+    scan_at(st, &[host("192.168.1.200", Some(mac))], now - ChDuration::days(40)).await;
+    scan_at(st, &[host("192.168.1.201", Some(mac))], now - ChDuration::days(10)).await;
+    scan_at(st, &[host("192.168.1.201", Some(mac))], now - ChDuration::hours(2)).await;
+    let id = dev_id_by_mac(st, mac).await;
+    sqlx::query("UPDATE devices SET alias='Laptop', note='desk', approved=TRUE WHERE id=$1").bind(id).execute(&st.db).await.unwrap();
+    sqlx::query("UPDATE presence SET end_ts = start_ts + interval '30 minutes' WHERE device_id=$1").bind(id).execute(&st.db).await.unwrap();
+    for (ago_h, rtt) in [(24 * 40, Some(1.5)), (24 * 3, None), (1, Some(2.25))] {
+        sqlx::query("INSERT INTO ping_results(device_id, ts, rtt_ms) VALUES($1, now() - make_interval(hours => $2), $3)")
+            .bind(id).bind(ago_h as i32).bind(rtt).execute(&st.db).await.unwrap();
+    }
+    st.log.write("SYSTEM", "line for the backup");
+    id
+}
+
+#[test]
+fn backup_names_are_validated() {
+    assert_eq!(auto_backup_name(nd(2026, 11, 29)), "auto-backup-2026-11-29.zip");
+    assert_eq!(backup_file_date("auto-backup-2026-11-29.zip"), Some(nd(2026, 11, 29)));
+    assert_eq!(backup_file_date("auto-backup-2026-11-29.json"), Some(nd(2026, 11, 29)), "0.13 JSON backups are listed too");
+    for bad in ["auto-backup-2026-13-01.zip", "auto-backup-2026-11-29.zip.tmp", ".auto-backup-2026-11-29.zip.tmp", "../etc/passwd",
+                "auto-backup-../../x.zip", "auto-backup-2026-1-2.zip", "other.zip", "auto-backup-2026-11-29.txt", ""] {
+        assert!(!valid_backup_name(bad), "{bad}");
+    }
+}
+
+#[test]
+fn backup_periods() {
+    assert!(same_period("weekly", nd(2026, 11, 30), nd(2026, 12, 6)));
+    assert!(!same_period("weekly", nd(2026, 12, 6), nd(2026, 12, 7)));
+    assert!(same_period("weekly", nd(2026, 12, 31), nd(2027, 1, 1)), "ISO week across the year end");
+    assert!(!same_period("weekly", nd(2025, 12, 31), nd(2026, 12, 30)));
+    assert!(same_period("monthly", nd(2026, 11, 1), nd(2026, 11, 30)));
+    assert!(!same_period("monthly", nd(2026, 11, 30), nd(2026, 12, 1)));
+    assert!(!same_period("monthly", nd(2025, 11, 5), nd(2026, 11, 5)));
+    assert!(same_period("daily", nd(2026, 11, 5), nd(2026, 11, 5)));
+    assert!(!same_period("daily", nd(2026, 11, 5), nd(2026, 11, 6)));
+    assert!(valid_history_days(0) && valid_history_days(7) && valid_history_days(3650));
+    assert!(!valid_history_days(-1) && !valid_history_days(3651));
+}
+
+#[test]
+fn backup_dir_validation() {
+    let d = temp_dir().join("nested").join("deeper");
+    assert_eq!(check_backup_dir(&d.display().to_string()).unwrap(), d, "created recursively");
+    assert!(files_in(&d).is_empty(), "write test file removed");
+    for bad in ["", "   ", "relative/dir", "/tmp/../etc", "/data/./x/../y"] {
+        assert!(check_backup_dir(bad).is_err(), "{bad:?}");
+    }
+    let f = temp_dir();
+    std::fs::write(&f, "file").unwrap();
+    assert!(check_backup_dir(&f.display().to_string()).is_err(), "a file, not a directory");
+    assert!(check_backup_dir(&format!("/{}", "x".repeat(600))).is_err(), "too long");
+    let _ = std::fs::remove_file(f);
+    let _ = std::fs::remove_dir_all(d.parent().unwrap().parent().unwrap());
+}
+
+#[test]
+fn event_log_merge() {
+    let log = EventLog::new(temp_log());
+    std::fs::write(log.path(), "02-11-2026 10:00:00 [SYSTEM] b\n04-11-2026 10:00:00 [SYSTEM] d\n").unwrap();
+    let added = log.merge("01-11-2026 10:00:00 [NEW] a\n02-11-2026 10:00:00 [SYSTEM] b\n03-11-2026 09:00:00 [ONLINE] c\ngarbage line\n03-11-2026 09:00:00 [ONLINE] c\n");
+    assert_eq!(added, 2, "existing, duplicate and invalid lines are skipped");
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    let msgs: Vec<&str> = text.lines().map(|l| &l[l.len() - 1..]).collect();
+    assert_eq!(msgs, vec!["a", "b", "c", "d"], "sorted by time (dd-mm-yyyy is not sortable as text)");
+    assert_eq!(log.merge(&text), 0, "idempotent");
+    let _ = std::fs::remove_file(log.path());
+}
+
+#[tokio::test]
+async fn archive_contains_everything_of_the_period() {
+    setup!(_g, st);
+    device_with_long_history(&st).await;
+    let all = unzip(&archive::build_archive(&st, 0).await.unwrap());
+    assert_eq!(all.keys().cloned().collect::<Vec<_>>(),
+        vec!["config.json", "events.log", "ip_history.csv", "manifest.json", "ping_results.csv", "presence.csv", "scans.csv", "users.json"]);
+    let m: Value = serde_json::from_str(&all["manifest.json"]).unwrap();
+    assert_eq!((m["app"].as_str(), m["format"].as_i64(), m["history_days"].as_i64()), (Some("devices-monitor"), Some(2), Some(0)));
+    assert!(m["history_from"].is_null());
+    assert_eq!(m["counts"]["presence"], 3);
+    assert_eq!(m["counts"]["ping_results"], 3);
+    assert_eq!(m["counts"]["ip_history"], 2);
+    assert_eq!(m["counts"]["scans"], 3);
+    assert_eq!(m["counts"]["users"], 1);
+    assert!(all["presence.csv"].starts_with("device_key,start,end\nmac:AA:00:00:00:02:00,"));
+    assert!(all["ping_results.csv"].contains(",1.5\n") && all["ping_results.csv"].contains(",2.25\n"));
+    assert!(all["ping_results.csv"].lines().any(|l| l.ends_with(',')), "no answer = empty rtt");
+    assert!(all["events.log"].contains("line for the backup"));
+    let users: Value = serde_json::from_str(&all["users.json"]).unwrap();
+    assert_eq!(users[0]["username"], "admin");
+    assert!(users[0]["password_hash"].as_str().unwrap().starts_with("$argon2"));
+    let c: Value = serde_json::from_str(&all["config.json"]).unwrap();
+    assert_eq!(c["devices"][0]["alias"], "Laptop");
+
+    // last 7 days: the old sessions / pings / scans are left out, the IP valid at the start is kept
+    let week = unzip(&archive::build_archive(&st, 7).await.unwrap());
+    let m: Value = serde_json::from_str(&week["manifest.json"]).unwrap();
+    assert_eq!(m["history_days"], 7);
+    assert!(m["history_from"].is_string());
+    assert_eq!((m["counts"]["presence"].as_i64(), m["counts"]["ping_results"].as_i64(), m["counts"]["scans"].as_i64()), (Some(1), Some(2), Some(1)));
+    assert_eq!(m["counts"]["ip_history"], 1);
+    assert!(week["ip_history.csv"].contains(",192.168.1.201,"), "{}", week["ip_history.csv"]);
+    assert!(week["events.log"].contains("line for the backup"), "today's log line is in the period");
+}
+
+#[tokio::test]
+async fn archive_roundtrip_into_an_empty_database() {
+    setup!(_g, st);
+    let id = device_with_long_history(&st).await;
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    call(&app, "POST", "/api/password", Some(&c), Some(json!({"old_password": "admin", "new_password": "s3cret-pass"}))).await;
+    call(&app, "POST", &format!("/api/devices/{id}/wake-schedules"), Some(&c), Some(json!({"time": "07:30", "days": [1, 2]}))).await;
+    let (s, h, zipb) = get_bytes(&app, "/api/backup.zip", &c).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h[header::CONTENT_TYPE], "application/zip");
+    assert!(h[header::CONTENT_DISPOSITION].to_str().unwrap().contains(".zip"));
+    let count = |db: PgPool, q: &'static str| async move { sqlx::query_scalar::<_, i64>(q).fetch_one(&db).await.unwrap() };
+    let before = [
+        count(st.db.clone(), "SELECT count(*) FROM presence").await,
+        count(st.db.clone(), "SELECT count(*) FROM ping_results").await,
+        count(st.db.clone(), "SELECT count(*) FROM ip_history").await,
+        count(st.db.clone(), "SELECT count(*) FROM scans").await,
+    ];
+
+    // disaster: database and log are gone
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;").execute(&st.db).await.unwrap();
+    init_db(&st.db).await.unwrap();
+    std::fs::write(st.log.path(), "").unwrap();
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap(); // fresh default account
+    let (s, r) = post_zip(&app, "/api/restore", &c, zipb.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["devices_new"], 1);
+    assert_eq!(r["wake_schedules"], 1);
+    assert_eq!(r["history"]["users"], 1);
+    let after = [
+        count(st.db.clone(), "SELECT count(*) FROM presence").await,
+        count(st.db.clone(), "SELECT count(*) FROM ping_results").await,
+        count(st.db.clone(), "SELECT count(*) FROM ip_history").await,
+        count(st.db.clone(), "SELECT count(*) FROM scans").await,
+    ];
+    assert_eq!(before, after, "all history back");
+    assert!(login(&app, "admin", "admin").await.is_none(), "the backed-up password is back");
+    let c = login(&app, "admin", "s3cret-pass").await.unwrap();
+    let (_, d, _) = call(&app, "GET", "/api/devices?period=all", Some(&c), None).await;
+    let dev = &d["devices"][0];
+    assert_eq!((dev["alias"].as_str(), dev["note"].as_str(), dev["approved"].as_bool()), (Some("Laptop"), Some("desk"), Some(true)));
+    assert!((dev["connected_secs"].as_f64().unwrap() - 3.0 * 1800.0).abs() < 2.0, "connected time from the restored sessions: {}", dev["connected_secs"]);
+    let first: DateTime<Utc> = serde_json::from_value(dev["first_seen"].clone()).unwrap();
+    assert!(first < Utc::now() - ChDuration::days(39), "first seen follows the restored history");
+    assert!(std::fs::read_to_string(st.log.path()).unwrap().contains("line for the backup"), "event log merged");
+
+    // restoring again adds nothing
+    let (_, r) = post_zip(&app, "/api/restore", &c, zipb).await;
+    for k in ["presence", "ping_results", "ip_history", "scans", "events"] {
+        assert_eq!(r["history"][k], 0, "{k}");
+    }
+}
+
+#[tokio::test]
+async fn archive_restore_keeps_newer_data_and_skips_overlaps() {
+    setup!(_g, st);
+    let id = device_with_long_history(&st).await;
+    let zipb = archive::build_archive(&st, 0).await.unwrap();
+    // since the backup: the old session was extended (overlaps the backed-up one), a new ping
+    sqlx::query("UPDATE presence SET end_ts = end_ts + interval '1 hour' WHERE device_id=$1").bind(id).execute(&st.db).await.unwrap();
+    sqlx::query("DELETE FROM ping_results WHERE rtt_ms IS NULL").execute(&st.db).await.unwrap();
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, r) = post_zip(&app, "/api/restore", &c, zipb).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["history"]["presence"], 0, "overlapping sessions are not duplicated");
+    assert_eq!(r["history"]["ping_results"], 1, "only the missing ping is added");
+    let longest: f64 = sqlx::query_scalar("SELECT max(EXTRACT(EPOCH FROM end_ts - start_ts))::float8 FROM presence").fetch_one(&st.db).await.unwrap();
+    assert!((longest - 5400.0).abs() < 1.0, "the newer, longer session is kept");
+}
+
+#[tokio::test]
+async fn invalid_archives_are_rejected() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let cfg = r#"{"app":"devices-monitor"}"#;
+    let man = r#"{"app":"devices-monitor","format":2}"#;
+    for (body, why) in [
+        (b"not a zip".to_vec(), "garbage"),
+        (make_zip(&[("config.json", cfg)]), "no manifest"),
+        (make_zip(&[("manifest.json", r#"{"app":"other"}"#), ("config.json", cfg)]), "other app"),
+        (make_zip(&[("manifest.json", r#"{"app":"devices-monitor","format":99}"#), ("config.json", cfg)]), "newer format"),
+        (make_zip(&[("manifest.json", man)]), "no config"),
+        (make_zip(&[("manifest.json", man), ("config.json", cfg), ("users.json", "nope")]), "broken users.json"),
+    ] {
+        let (s, _) = post_zip(&app, "/api/restore", &c, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{why}");
+    }
+    // invalid lines are skipped and reported, the rest is restored
+    let z = make_zip(&[
+        ("manifest.json", man),
+        ("config.json", r#"{"app":"devices-monitor","devices":[{"device_key":"mac:AA:00:00:00:03:00","ip":"192.168.1.30"}]}"#),
+        ("presence.csv", "device_key,start,end\nmac:AA:00:00:00:03:00,2026-11-01T10:00:00Z,2026-11-01T11:00:00Z\nmac:AA:00:00:00:03:00,bad,2026-11-01T11:00:00Z\nmac:AA:00:00:00:03:00,2026-11-02T11:00:00Z,2026-11-02T10:00:00Z\ntoo,many,fields,here\n"),
+        ("ping_results.csv", "device_key,ts,rtt_ms\nmac:AA:00:00:00:03:00,2026-11-01T10:00:00Z,-5\nnokey,2026-11-01T10:00:00Z,1\n"),
+        ("users.json", r#"[{"username":"x","password_hash":"plain-text"}]"#),
+    ]);
+    let (s, r) = post_zip(&app, "/api/restore", &c, z).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["history"]["presence"], 1);
+    assert_eq!(r["history"]["users"], 0, "a non-Argon2 hash is never stored");
+    assert_eq!(r["skipped"], json!(["6 invalid history line(s)"]));
+    let (s, _) = post_zip(&app, "/api/restore", "sid=invalid", make_zip(&[])).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn auto_backup_frequencies_and_nothing_is_deleted() {
+    setup!(_g, st);
+    device_with_long_history(&st).await;
+    let d = temp_dir();
+    assert_eq!(run_auto_backup(&st, nd(2026, 11, 1), &cfg("never", Some(&d), 0)).await.unwrap(), None);
+    assert!(!d.exists(), "nothing created when off");
+
+    // daily
+    assert_eq!(run_auto_backup(&st, nd(2026, 11, 1), &cfg("daily", Some(&d), 0)).await.unwrap().as_deref(), Some("auto-backup-2026-11-01.zip"));
+    assert_eq!(run_auto_backup(&st, nd(2026, 11, 1), &cfg("daily", Some(&d), 0)).await.unwrap(), None);
+    for day in 2..=20 {
+        run_auto_backup(&st, nd(2026, 11, day), &cfg("daily", Some(&d), 0)).await.unwrap();
+    }
+    std::fs::write(d.join("my-notes.txt"), "keep me").unwrap();
+    assert_eq!(files_in(&d).len(), 21, "20 archives + foreign file: nothing is ever deleted");
+    let a = unzip(&std::fs::read(d.join("auto-backup-2026-11-05.zip")).unwrap());
+    assert!(a["presence.csv"].lines().count() > 1, "archives contain the history");
+    let _ = std::fs::remove_dir_all(&d);
+
+    // weekly: one per ISO week
+    let w = temp_dir();
+    let mut written = vec![];
+    for day in (0..15).map(|i| nd(2026, 11, 30) + ChDuration::days(i)) {
+        if let Some(n) = run_auto_backup(&st, day, &cfg("weekly", Some(&w), 30)).await.unwrap() {
+            written.push(n);
+        }
+    }
+    assert_eq!(written, vec!["auto-backup-2026-11-30.zip", "auto-backup-2026-12-07.zip", "auto-backup-2026-12-14.zip"]);
+    let _ = std::fs::remove_dir_all(&w);
+
+    // monthly; an old 0.13 JSON backup (no history) does not count
+    let m = temp_dir();
+    std::fs::create_dir_all(&m).unwrap();
+    std::fs::write(m.join("auto-backup-2026-11-03.json"), "{}").unwrap();
+    let mut written = vec![];
+    for day in (0..70).map(|i| nd(2026, 11, 15) + ChDuration::days(i)) {
+        if let Some(n) = run_auto_backup(&st, day, &cfg("monthly", Some(&m), 0)).await.unwrap() {
+            written.push(n);
+        }
+    }
+    assert_eq!(written, vec!["auto-backup-2026-11-15.zip", "auto-backup-2026-12-01.zip", "auto-backup-2027-01-01.zip"]);
+    assert!(m.join("auto-backup-2026-11-03.json").exists(), "the old file is kept");
+    let _ = std::fs::remove_dir_all(&m);
+}
+
+#[tokio::test]
+async fn auto_backup_default_dir_and_errors() {
+    setup!(_g, st);
+    let mut st = st;
+    st.backup_dir = temp_dir();
+    assert!(run_auto_backup(&st, nd(2026, 11, 1), &cfg("daily", None, 0)).await.unwrap().is_some());
+    assert_eq!(files_in(&st.backup_dir), vec!["auto-backup-2026-11-01.zip"], "no temp files left");
+    let f = temp_dir();
+    std::fs::write(&f, "a file").unwrap();
+    assert!(run_auto_backup(&st, nd(2026, 11, 2), &cfg("daily", Some(&f), 0)).await.is_err());
+    assert_eq!(run_auto_backup(&st, nd(2026, 11, 3), &cfg("hourly", None, 0)).await.unwrap(), None);
+    let _ = std::fs::remove_file(f);
+    let _ = std::fs::remove_dir_all(&st.backup_dir);
+}
+
+#[tokio::test]
+async fn backup_settings_api() {
+    setup!(_g, st);
+    let mut st = st;
+    st.backup_dir = temp_dir();
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+
+    let (s, b, _) = call(&app, "GET", "/api/backup-settings", Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!((b["frequency"].as_str(), b["history_days"].as_i64()), (Some("weekly"), Some(0)), "weekly, whole history by default");
+    assert!(b.get("keep").is_none(), "no automatic deleting");
+    assert_eq!(b["dir"], st.backup_dir.display().to_string());
+
+    let custom = temp_dir().join("bk");
+    let (s, b, _) = call(&app, "PUT", "/api/backup-settings", Some(&c), Some(json!({"frequency": "daily", "dir": custom.display().to_string(), "history_days": 90}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!((b["frequency"].as_str(), b["history_days"].as_i64(), b["dir"].as_str()), (Some("daily"), Some(90), Some(custom.to_str().unwrap())));
+    assert!(st.log.read(1, Some("SYSTEM"), None)[0]["msg"].as_str().unwrap().contains("history of the last 90 days"));
+    let (_, b, _) = call(&app, "PUT", "/api/backup-settings", Some(&c), Some(json!({"frequency": "MONTHLY"}))).await;
+    assert_eq!((b["frequency"].as_str(), b["history_days"].as_i64(), b["custom_dir"].as_str()), (Some("monthly"), Some(90), Some(custom.to_str().unwrap())));
+    for bad_body in [json!({"frequency": "hourly"}), json!({"history_days": -1}), json!({"history_days": 4000}), json!({"dir": "relative/x"}), json!({"dir": "/tmp/../etc"})] {
+        let (s, _, _) = call(&app, "PUT", "/api/backup-settings", Some(&c), Some(bad_body.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad_body}");
+    }
+
+    // back up now -> listed, downloadable, restorable from the server
+    let (s, r, _) = call(&app, "POST", "/api/backups/run", Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let name = r["name"].as_str().unwrap().to_string();
+    assert!(name.ends_with(".zip") && r["size"].as_u64().unwrap() > 100);
+    let (_, l, _) = call(&app, "GET", "/api/backups", Some(&c), None).await;
+    assert_eq!((l["files"][0]["name"].as_str(), l["files"][0]["kind"].as_str()), (Some(name.as_str()), Some("archive")));
+    let (s, h, body) = get_bytes(&app, &format!("/api/backups/{name}"), &c).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h[header::CONTENT_TYPE], "application/zip");
+    let m: Value = serde_json::from_str(&unzip(&body)["manifest.json"]).unwrap();
+    assert_eq!(m["history_days"], 90);
+    let (s, r, _) = call(&app, "POST", &format!("/api/backups/{name}/restore"), Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert!(r["history"].is_object());
+    let (s, _, _) = call(&app, "POST", "/api/backups/auto-backup-2000-01-01.zip/restore", Some(&c), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&app, "POST", "/api/backups/other.zip/restore", Some(&c), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // explicit period for the download
+    let (_, _, z) = get_bytes(&app, "/api/backup.zip?days=7", &c).await;
+    assert_eq!(serde_json::from_str::<Value>(&unzip(&z)["manifest.json"]).unwrap()["history_days"], 7);
+    let (s, _, _) = get_bytes(&app, "/api/backup.zip?days=-3", &c).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // "" = default directory again
+    let (_, b, _) = call(&app, "PUT", "/api/backup-settings", Some(&c), Some(json!({"dir": ""}))).await;
+    assert!(b["custom_dir"].is_null());
+    let (_, l, _) = call(&app, "GET", "/api/backups", Some(&c), None).await;
+    assert_eq!(l["files"], json!([]), "the list follows the current directory");
+
+    for (m, u) in [("GET", "/api/backup-settings"), ("PUT", "/api/backup-settings"), ("POST", "/api/backups/run"), ("GET", "/api/backups"),
+                   ("GET", "/api/fs/dirs"), ("GET", "/api/backup.zip"), ("POST", "/api/backups/x/restore")] {
+        let (s, _, _) = call(&app, m, u, None, Some(json!({}))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{m} {u}");
+    }
+    let _ = std::fs::remove_dir_all(custom.parent().unwrap());
+    let _ = std::fs::remove_dir_all(&st.backup_dir);
+}
+
+#[tokio::test]
+async fn backup_download_rejects_bad_names() {
+    setup!(_g, st);
+    let mut st = st;
+    st.backup_dir = temp_dir();
+    run_auto_backup(&st, nd(2026, 11, 2), &cfg("daily", None, 0)).await.unwrap();
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, _, _) = get_bytes(&app, "/api/backups/auto-backup-2026-11-02.zip", &c).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = get_raw(&app, "/api/backups/auto-backup-2026-10-01.zip", Some(&c)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    for bad in ["..%2F..%2Fetc%2Fpasswd", "other.zip", "auto-backup-..%2Fx.zip"] {
+        let (s, _, _) = get_raw(&app, &format!("/api/backups/{bad}"), Some(&c)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let _ = std::fs::remove_dir_all(&st.backup_dir);
+}
+
+#[tokio::test]
+async fn directory_picker() {
+    setup!(_g, st);
+    let root = temp_dir();
+    for d in ["b-dir", "A-dir", ".hidden", "c-dir/sub"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(root.join("file.txt"), "x").unwrap();
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let q = |p: &std::path::Path| format!("/api/fs/dirs?path={}", p.display().to_string().replace('/', "%2F"));
+    let (s, r, _) = call(&app, "GET", &q(&root), Some(&c), None).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["dirs"], json!(["A-dir", "b-dir", "c-dir"]), "only directories, sorted, no hidden ones");
+    assert_eq!(r["writable"], true);
+    assert_eq!(r["parent"], root.parent().unwrap().display().to_string());
+    let (_, r, _) = call(&app, "GET", &q(&root.join("c-dir/new/deeper")), Some(&c), None).await;
+    assert_eq!(r["path"], root.join("c-dir").canonicalize().unwrap().display().to_string());
+    assert_eq!(r["dirs"], json!(["sub"]));
+    let (_, r, _) = call(&app, "GET", "/api/fs/dirs?path=%2F", Some(&c), None).await;
+    assert!(r["parent"].is_null());
+    let (s, _, _) = call(&app, "GET", "/api/fs/dirs?path=relative", Some(&c), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn backup_restore_carries_backup_settings_but_not_dir() {
+    setup!(_g, st);
+    let mut st = st;
+    st.backup_dir = temp_dir();
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let custom = temp_dir();
+    call(&app, "PUT", "/api/backup-settings", Some(&c), Some(json!({"frequency": "monthly", "history_days": 30, "dir": custom.display().to_string()}))).await;
+    let (_, bk, _) = call(&app, "GET", "/api/backup", Some(&c), None).await;
+    assert_eq!(bk["backup"], json!({"frequency": "monthly", "history_days": 30}), "no directory in the file");
+    call(&app, "PUT", "/api/backup-settings", Some(&c), Some(json!({"frequency": "never", "history_days": 0, "dir": ""}))).await;
+    let (s, r, _) = call(&app, "POST", "/api/restore", Some(&c), Some(bk)).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (_, b, _) = call(&app, "GET", "/api/backup-settings", Some(&c), None).await;
+    assert_eq!((b["frequency"].as_str(), b["history_days"].as_i64()), (Some("monthly"), Some(30)));
+    assert!(b["custom_dir"].is_null(), "directory of this server is kept");
+
+    // 0.13 / 0.14 backups: backup_keep 0 = off, other "keep" values are simply ignored
+    let (s, r, _) = call(&app, "POST", "/api/restore", Some(&c), Some(json!({"app": "devices-monitor", "settings": {"backup_keep": 0}}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["skipped"], json!([]));
+    let (_, b, _) = call(&app, "GET", "/api/backup-settings", Some(&c), None).await;
+    assert_eq!(b["frequency"], "never");
+    let (_, r, _) = call(&app, "POST", "/api/restore", Some(&c), Some(json!({"app": "devices-monitor", "backup": {"frequency": "daily", "keep": 4}}))).await;
+    assert_eq!(r["skipped"], json!([]));
+    let bad = json!({"app": "devices-monitor", "backup": {"frequency": "hourly", "history_days": -5}});
+    let (_, r, _) = call(&app, "POST", "/api/restore", Some(&c), Some(bad)).await;
+    assert_eq!(r["skipped"], json!(["backup frequency hourly", "backup history period"]));
+    let _ = std::fs::remove_dir_all(&custom);
+    let _ = std::fs::remove_dir_all(&st.backup_dir);
+}
+
+#[tokio::test]
+async fn legacy_backup_keep_zero_means_never() {
+    setup!(_g, st);
+    sqlx::query("INSERT INTO settings(key,value) VALUES('backup_keep','0')").execute(&st.db).await.unwrap();
+    assert_eq!(load_backup_cfg(&st.db).await.frequency, "never");
+    sqlx::query("UPDATE settings SET value='5' WHERE key='backup_keep'").execute(&st.db).await.unwrap();
+    assert_eq!(load_backup_cfg(&st.db).await.frequency, "weekly");
+}
+
+// ======================= v0.14: fixes from the code review =======================
+
+async fn call_h(app: &Router, method: &str, uri: &str, cookie: &str, headers: &[(&str, &str)], body: &str) -> StatusCode {
+    let mut b = HttpRequest::builder().method(method).uri(uri).header(header::COOKIE, cookie);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    app.clone().oneshot(b.body(Body::from(body.to_string())).unwrap()).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn saving_other_flags_keeps_ping_down_state() {
+    setup!(_g, st);
+    scan_at(&st, &[host("192.168.1.120", Some("AA:00:00:00:01:20"))], Utc::now()).await;
+    let id = dev_id_by_mac(&st, "AA:00:00:00:01:20").await;
+    sqlx::query("UPDATE devices SET ping=TRUE, ping_down=TRUE, ping_fail=5 WHERE id=$1").bind(id).execute(&st.db).await.unwrap();
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    // the dialog sends all flags when "approved" is ticked
+    call(&app, "PUT", &format!("/api/devices/{id}"), Some(&c), Some(json!({"watch": false, "ping": true, "approved": true}))).await;
+    let (down, fail): (bool, i32) = sqlx::query_as("SELECT ping_down, ping_fail FROM devices WHERE id=$1").bind(id).fetch_one(&st.db).await.unwrap();
+    assert_eq!((down, fail), (true, 5), "unchanged ping flag does not reset the state");
+    // switching ping off and on really resets it
+    call(&app, "PUT", &format!("/api/devices/{id}"), Some(&c), Some(json!({"ping": false}))).await;
+    let (down, fail): (bool, i32) = sqlx::query_as("SELECT ping_down, ping_fail FROM devices WHERE id=$1").bind(id).fetch_one(&st.db).await.unwrap();
+    assert_eq!((down, fail), (false, 0));
+}
+
+#[tokio::test]
+async fn cross_site_requests_are_blocked() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let body = r#"{"app":"devices-monitor"}"#;
+    let json_ct = ("content-type", "application/json");
+    // form post from another site (text/plain, no preflight)
+    assert_eq!(call_h(&app, "POST", "/api/restore", &c, &[("content-type", "text/plain"), ("sec-fetch-site", "cross-site")], body).await, StatusCode::FORBIDDEN);
+    assert_eq!(call_h(&app, "POST", "/api/scan", &c, &[("sec-fetch-site", "same-site")], "").await, StatusCode::FORBIDDEN, "other port / subdomain");
+    assert_eq!(call_h(&app, "POST", "/api/scan", &c, &[("origin", "http://evil.example"), ("host", "nas:8011")], "").await, StatusCode::FORBIDDEN);
+    // restore without JSON content type (old browsers without Sec-Fetch-*)
+    assert_eq!(call_h(&app, "POST", "/api/restore", &c, &[("content-type", "text/plain")], body).await, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    // own page and scripts are fine
+    assert_eq!(call_h(&app, "POST", "/api/restore", &c, &[json_ct, ("sec-fetch-site", "same-origin")], body).await, StatusCode::OK);
+    assert_eq!(call_h(&app, "POST", "/api/scan", &c, &[("origin", "http://nas:8011"), ("host", "nas:8011")], "").await, StatusCode::OK);
+    assert_eq!(call_h(&app, "POST", "/api/scan", &c, &[], "").await, StatusCode::OK, "curl");
+    // reading is always allowed
+    assert_eq!(call_h(&app, "GET", "/api/me", &c, &[("sec-fetch-site", "cross-site")], "").await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn one_mac_on_two_ips_in_one_scan_is_not_an_ip_change() {
+    setup!(_g, st);
+    let mac = Some("AA:00:00:00:01:30");
+    let t = Utc::now() - ChDuration::minutes(5);
+    for i in 0..3 {
+        scan_at(&st, &[host("192.168.1.130", mac), host("192.168.1.131", mac)], t + ChDuration::minutes(i)).await;
+    }
+    assert!(st.log.read(10, Some("IP_CHANGE"), None).is_empty());
+    let id = dev_id_by_mac(&st, "AA:00:00:00:01:30").await;
+    let (ip, n): (String, i64) = sqlx::query_as("SELECT d.ip, (SELECT count(*) FROM ip_history WHERE device_id=d.id) FROM devices d WHERE id=$1").bind(id).fetch_one(&st.db).await.unwrap();
+    assert_eq!((ip.as_str(), n), ("192.168.1.130", 1));
+    let sess: i64 = sqlx::query_scalar("SELECT count(*) FROM presence WHERE device_id=$1").bind(id).fetch_one(&st.db).await.unwrap();
+    assert_eq!(sess, 1);
+}
+
+#[tokio::test]
+async fn grace_includes_scan_round_duration() {
+    setup!(_g, st);
+    assert_eq!(grace_secs(&st.db).await, 60 * 3 + 15);
+    // two networks, the last scan of each took 20 s and 9.5 s (an older, longer one does not count)
+    sqlx::query("INSERT INTO networks(name,cidr) VALUES('B','10.1.0.0/24')").execute(&st.db).await.unwrap();
+    let ids: Vec<i32> = sqlx::query_scalar("SELECT id FROM networks ORDER BY id").fetch_all(&st.db).await.unwrap();
+    for (net, ago, ms) in [(ids[0], 120, 90_000), (ids[0], 10, 20_000), (ids[1], 5, 9_500), (ids[1], 7200, 500_000)] {
+        sqlx::query("INSERT INTO scans(network_id, ts, online_count, duration_ms) VALUES($1, now() - make_interval(secs => $2), 1, $3)")
+            .bind(net).bind(ago as f64).bind(ms).execute(&st.db).await.unwrap();
+    }
+    let s = load_settings(&st.db).await;
+    assert_eq!(s.round_secs, 30, "20 s + 9.5 s rounded up");
+    assert_eq!(s.grace(), (60 + 30) * 3 + 15);
+}
+
+#[tokio::test]
+async fn settings_without_ping_fields_keep_ping_values() {
+    setup!(_g, st);
+    let app = build_app(st);
+    let c = login(&app, "admin", "admin").await.unwrap();
+    call(&app, "PUT", "/api/settings", Some(&c), Some(json!({"scan_interval": 60, "offline_after_misses": 3, "retention_days": 365, "ping_interval": 120, "ping_fail_threshold": 9}))).await;
+    call(&app, "PUT", "/api/settings", Some(&c), Some(json!({"scan_interval": 90, "offline_after_misses": 3, "retention_days": 365}))).await;
+    let (_, s, _) = call(&app, "GET", "/api/settings", Some(&c), None).await;
+    assert_eq!((s["scan_interval"].as_i64(), s["ping_interval"].as_i64(), s["ping_fail_threshold"].as_i64()), (Some(90), Some(120), Some(9)));
+}
+
+#[tokio::test]
+async fn restore_normalises_network_sets_watch_state_and_checks_ip() {
+    setup!(_g, st);
+    scan_at(&st, &[host("192.168.1.140", Some("AA:00:00:00:01:40"))], Utc::now()).await;
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let b = json!({"app": "devices-monitor",
+        "networks": [{"name": "Lab", "cidr": "10.7.0.5/24"}],
+        "devices": [
+            {"device_key": "mac:AA:00:00:00:01:40", "ip": "192.168.1.140", "watch": true},
+            {"device_key": "mac:AA:00:00:00:01:41", "ip": "10.7.0.9", "network_cidr": "10.7.0.5/24"},
+            {"device_key": "mac:AA:00:00:00:01:42", "ip": "not-an-ip"}]});
+    let (s, r, _) = call(&app, "POST", "/api/restore", Some(&c), Some(b)).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["skipped"], json!(["device mac:AA:00:00:00:01:42"]));
+    let net: Option<String> = sqlx::query_scalar("SELECT n.cidr FROM devices d JOIN networks n ON n.id=d.network_id WHERE d.device_key='mac:AA:00:00:00:01:41'").fetch_optional(&st.db).await.unwrap();
+    assert_eq!(net.as_deref(), Some("10.7.0.0/24"), "device assigned to the normalised network");
+    let state: Option<bool> = sqlx::query_scalar("SELECT state_online FROM devices WHERE mac='AA:00:00:00:01:40'").fetch_one(&st.db).await.unwrap();
+    assert_eq!(state, Some(true), "watched + online now -> no spurious ONLINE event on the next scan");
+    scan_at(&st, &[host("192.168.1.140", Some("AA:00:00:00:01:40"))], Utc::now()).await;
+    assert!(st.log.read(10, Some("ONLINE"), None).is_empty());
+}
+
+#[tokio::test]
+async fn re_enabling_a_weekly_wake_does_not_fire_a_missed_run() {
+    setup!(_g, st);
+    scan_at(&st, &[host("192.168.1.150", Some("AA:BB:CC:DD:EE:50"))], Utc::now()).await;
+    let a = dev_id_by_mac(&st, "AA:BB:CC:DD:EE:50").await;
+    let now = Utc::now();
+    let t = (now - ChDuration::minutes(3)).with_timezone(&chrono::Local).format("%H:%M").to_string();
+    let wid: i32 = sqlx::query_scalar("INSERT INTO wake_schedules(device_id, time_of_day, days, enabled, created_at) VALUES($1,$2,127,FALSE, now() - interval '30 days') RETURNING id")
+        .bind(a).bind(t).fetch_one(&st.db).await.unwrap();
+    let app = build_app(st.clone());
+    let c = login(&app, "admin", "admin").await.unwrap();
+    let (s, _, _) = call(&app, "PUT", &format!("/api/wake-schedules/{wid}"), Some(&c), Some(json!({"enabled": true}))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(run_due_wakes(&st, &Utc::now().with_timezone(&chrono::Local)).await.unwrap(), 0, "the run 3 min ago was while it was off");
+    // enabling an already enabled schedule does not move its start
+    let before: DateTime<Utc> = sqlx::query_scalar("SELECT created_at FROM wake_schedules WHERE id=$1").bind(wid).fetch_one(&st.db).await.unwrap();
+    call(&app, "PUT", &format!("/api/wake-schedules/{wid}"), Some(&c), Some(json!({"enabled": true}))).await;
+    let after: DateTime<Utc> = sqlx::query_scalar("SELECT created_at FROM wake_schedules WHERE id=$1").bind(wid).fetch_one(&st.db).await.unwrap();
+    assert_eq!(before, after);
 }

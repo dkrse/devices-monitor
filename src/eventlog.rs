@@ -69,6 +69,41 @@ impl EventLog {
         tracing::info!("event [{kind}] {msg}");
     }
 
+    /// The whole current log file (for backups).
+    pub fn read_all(&self) -> String {
+        let _g = self.lock.lock().unwrap();
+        std::fs::read_to_string(&self.path).unwrap_or_default()
+    }
+
+    /// Merge lines from a backup: lines already present are skipped, the result is sorted by time
+    /// (lines with the same time keep their order). Returns the number of added lines.
+    pub fn merge(&self, text: &str) -> usize {
+        let _g = self.lock.lock().unwrap();
+        let cur = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let have: std::collections::HashSet<&str> = cur.lines().collect();
+        let mut add: Vec<&str> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for l in text.lines() {
+            if parse_line(l).is_some() && !have.contains(l) && seen.insert(l) {
+                add.push(l);
+            }
+        }
+        if add.is_empty() {
+            return 0;
+        }
+        let key = |l: &str| parse_line(l).and_then(|(ts, _, _)| chrono::NaiveDateTime::parse_from_str(&ts, "%d-%m-%Y %H:%M:%S").ok());
+        let mut all: Vec<&str> = cur.lines().filter(|l| !l.is_empty()).chain(add.iter().copied()).collect();
+        all.sort_by_key(|l| key(l));
+        let mut out = all.join("\n");
+        out.push('\n');
+        let tmp = self.path.with_extension("merge.tmp");
+        if std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, &self.path)).is_err() {
+            tracing::error!("event log merge failed: {}", self.path.display());
+            return 0;
+        }
+        add.len()
+    }
+
     /// Newest first, optionally filtered by kind and/or text.
     /// Only the last `TAIL_BYTES` of the file are read and no lock is held (the file is append-only),
     /// so reading never blocks the scanner from writing events.

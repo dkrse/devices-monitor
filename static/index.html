@@ -77,8 +77,8 @@ canvas{width:100%;height:220px;display:block}
 .tl-ax{position:relative;height:16px;font-size:11px;color:var(--mut)}
 .tl-ax span{position:absolute;transform:translateX(-50%)}
 .tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:4px;border:1px solid var(--line);color:var(--mut);margin-left:4px}
-.k-NEW{color:#e3b341}.k-ONLINE{color:var(--ok)}.k-OFFLINE{color:var(--warn)}.k-SYSTEM{color:var(--mut)}.k-PING_DOWN{color:var(--warn)}.k-PING_UP{color:var(--ok)}.k-MERGE{color:#a371f7}
-.tag.unk{color:#e3b341;border-color:#e3b341}.tag.down{color:var(--warn);border-color:var(--warn)}.tag.rnd{color:#a371f7;border-color:#a371f7}
+.k-NEW{color:#e3b341}.k-ONLINE{color:var(--ok)}.k-OFFLINE{color:var(--warn)}.k-SYSTEM{color:var(--mut)}.k-PING_DOWN{color:var(--warn)}.k-PING_UP{color:var(--ok)}.k-IP_CHANGE{color:#58a6ff}.k-WAKE{color:#a371f7}
+.tag.unk{color:#e3b341;border-color:#e3b341}.tag.down{color:var(--warn);border-color:var(--warn)}.tag.rnd{color:#a371f7;border-color:#a371f7}.tag.conf{color:var(--errfg);border-color:var(--errfg)}
 .tile.click{cursor:pointer}.tile.click:hover{border-color:var(--acc)}
 .chk{display:flex;gap:6px;align-items:center;color:var(--text)}
 .stats4{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin:8px 0}
@@ -148,7 +148,9 @@ canvas{width:100%;height:220px;display:block}
       <input id="devSearch" placeholder="Search (IP, MAC, name, note…)" style="flex:1;min-width:200px">
       <label class="mut small"><input type="checkbox" id="onlyOnline"> online only</label>
       <label class="mut small"><input type="checkbox" id="onlyUnknown"> unknown only</label>
+      <label class="mut small"><input type="checkbox" id="onlyRandom"> random MAC only</label>
       <button class="b sec" id="approveShown">Approve shown</button>
+      <button class="b danger" id="deleteShown" title="Delete all devices matching the current filter (e.g. old random-MAC duplicates)">Delete shown</button>
       <button class="b sec" id="csvBtn">Export CSV</button>
     </div>
     <div class="tw"><table>
@@ -192,8 +194,45 @@ canvas{width:100%;height:220px;display:block}
         <label>Keep history (days)<input name="retention_days" type="number" min="7" max="3650"></label>
         <label>Ping interval for monitored devices (seconds)<input name="ping_interval" type="number" min="5" max="3600"></label>
         <label>Log "ping down" after this many failed pings in a row<input name="ping_fail_threshold" type="number" min="1" max="100"></label>
+        <label>Delete unknown devices not seen for this many days (0 = off)<input name="cleanup_unknown_days" type="number" min="0" max="3650"></label>
+        <p class="mut small" style="margin:0">Only devices that are not approved and have no watch, ping or wake schedule are removed – typically old duplicates of phones with a random (private) MAC address.</p>
         <p class="mut small" style="margin:0">Changes are saved automatically.</p>
       </form>
+    </div>
+    <div class="card">
+      <h2>Status</h2>
+      <div id="healthBox" class="mut small">Loading…</div>
+      <p class="mut small">Public endpoint for monitoring tools: <code>/api/health</code> (HTTP 200 = OK, 503 = problem).</p>
+    </div>
+    <div class="card">
+      <h2>Backup</h2>
+      <p class="mut small">Everything as one ZIP archive: settings, names, notes, flags, networks, wake schedules, user accounts, and the history of the chosen period – connected time (sessions), ping results, IP history, scans and the event log.</p>
+      <div class="row">
+        <a class="b sec" id="bkDownload" href="/api/backup.zip" style="text-decoration:none" download>Download backup</a>
+        <button class="b sec" id="restoreBtn" type="button">Restore from file…</button>
+        <input type="file" id="restoreFile" accept=".zip,.json,application/zip,application/json" class="hidden">
+      </div>
+      <div id="restoreMsg" class="msg"></div>
+      <h3 style="margin:14px 0 6px;font-size:14px">Automatic backup</h3>
+      <form class="form" id="bkForm" onsubmit="return false" style="max-width:none">
+        <label>How often<span class="seg" id="bkFreq"></span></label>
+        <label>Directory on the server
+          <span class="row" style="margin:0;gap:6px;flex-wrap:nowrap">
+            <input id="bkDir" placeholder="/data/backups" style="flex:1;min-width:0">
+            <button class="b sec" id="bkDirBtn" type="button">Choose…</button>
+            <button class="b sec" id="bkDirDef" type="button" title="Use the default directory">Default</button>
+          </span>
+        </label>
+        <label>History in the backup
+          <select id="bkHist" style="width:max-content">
+            <option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option>
+            <option value="365">Last year</option><option value="0">Everything</option>
+          </select>
+        </label>
+      </form>
+      <p class="mut small" id="bkHint" style="margin:6px 0"></p>
+      <div class="row" style="margin:6px 0"><button class="b sec" id="bkNow" type="button">Back up now</button></div>
+      <div id="autoBackups" class="mut small">Loading…</div>
     </div>
     <div class="card">
       <h2>Account</h2>
@@ -222,7 +261,7 @@ canvas{width:100%;height:220px;display:block}
       <a class="b sec" href="/api/log/download" style="text-decoration:none">Download .log</a>
     </div>
     <div class="mut small" id="logFile" style="margin-bottom:8px"></div>
-    <div class="tw"><table><thead><tr><th>Time</th><th>Type</th><th>Message</th></tr></thead><tbody id="logBody"></tbody></table></div>
+    <div class="tw"><table><thead><tr><th>Time</th><th>Type</th><th>Message</th><th></th></tr></thead><tbody id="logBody"></tbody></table></div>
     <div class="pager" id="logPager"></div>
   </div>
 </section>
@@ -230,6 +269,16 @@ canvas{width:100%;height:220px;display:block}
 </div>
 
 <div id="toast"></div>
+<div id="dirModal" class="modal hidden">
+  <div class="card" style="width:min(520px,100%)">
+    <div class="row" style="justify-content:space-between"><h2 style="margin:0">Choose backup directory</h2><button class="b sec" id="dirClose" type="button">Close</button></div>
+    <div class="row" style="flex-wrap:nowrap"><button class="b sec" id="dirUp" type="button" title="Parent directory">↑</button><input id="dirPath" style="flex:1;min-width:0" title="Type a path and press Enter"></div>
+    <div class="mut small" id="dirInfo" style="margin-bottom:6px"></div>
+    <div class="tw" style="max-height:320px;overflow:auto"><table><tbody id="dirList"></tbody></table></div>
+    <div class="row" style="margin-top:10px;flex-wrap:nowrap"><input id="dirNew" placeholder="New folder name (optional)" style="flex:1;min-width:0"><button class="b" id="dirSelect" type="button">Use this directory</button></div>
+    <p class="mut small" style="margin:0">The app runs in Docker: only directories mounted as a volume (e.g. <code>/data</code>) survive a container rebuild.</p>
+  </div>
+</div>
 <div id="pwModal" class="modal hidden">
   <div class="card" style="width:min(420px,100%)">
     <div class="row" style="justify-content:space-between"><h2 style="margin:0">Change password</h2><button class="b sec" id="pwClose" type="button">Close</button></div>
@@ -247,12 +296,15 @@ canvas{width:100%;height:220px;display:block}
   <div class="card">
     <div class="row" style="justify-content:space-between">
       <h2 style="margin:0" id="mTitle"></h2>
-      <span class="row" style="margin:0"><a class="b sec" id="mCsv" href="#" style="text-decoration:none" download>Download CSV</a><button class="b sec" id="mClose">Close</button></span>
+    </div>
+    <div class="row" id="mActions" style="justify-content:flex-end">
+      <button class="b danger" id="mDelete">Delete</button>
+      <button class="b sec" id="mWake">Wake (WoL)</button>
+      <a class="b sec" id="mCsv" href="#" style="text-decoration:none" download>Download CSV</a>
+      <button class="b sec" id="mClose">Close</button>
     </div>
     <div class="row">
       <input id="mAlias" placeholder="Custom device name" style="flex:1">
-      <button class="b sec" id="mWake">Wake (WoL)</button>
-      <button class="b danger" id="mDelete">Delete</button>
     </div>
     <textarea id="mNote" rows="3" placeholder="Note (e.g. location, owner…)" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:8px;font:inherit;margin-bottom:8px"></textarea>
     <div class="row"><button class="b" id="mSave">Save name and note</button><span class="mut small">Name and note are bound to the MAC address – they persist when the IP changes.</span></div>
@@ -262,11 +314,19 @@ canvas{width:100%;height:220px;display:block}
       <label class="chk"><input type="checkbox" id="mWatch"> Log online / offline events</label>
       <label class="chk"><input type="checkbox" id="mPing"> Ping monitoring (latency &amp; availability)</label>
     </div>
-    <div class="row" id="mMergeRow">
-      <span class="mut">Merge this device into:</span>
-      <select id="mMergeTo" style="flex:1;min-width:200px"></select>
-      <button class="b sec" id="mMerge" type="button">Merge</button>
+    <h2 style="margin-top:8px">Wake schedule</h2>
+    <div id="mWakeBox">
+      <div class="tw"><table><thead><tr><th>When</th><th>Next run</th><th>Last run</th><th>Active</th><th></th></tr></thead><tbody id="mWakeList"></tbody></table></div>
+      <div class="row" style="margin-top:8px">
+        <span class="seg" id="mWakeKind"></span>
+        <span id="mWakeOnce" class="row" style="margin:0;gap:4px;position:relative"><input id="mWakeAt" placeholder="dd-mm-yyyy hh:mm" maxlength="16" style="width:18ch;box-sizing:content-box;font-variant-numeric:tabular-nums" title="Date and time, 24 h – e.g. 30-11-2026 07:30"><button class="b sec" id="mWakeAtBtn" type="button" title="Pick date and time" style="padding:7px 9px;line-height:0"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg></button><input type="datetime-local" id="mWakeAtPick" tabindex="-1" style="position:absolute;opacity:0;pointer-events:none;width:1px;height:1px"></span>
+        <span id="mWakeWeekly" class="row hidden" style="margin:0"><span class="row" style="margin:0;gap:4px;position:relative"><input id="mWakeTime" value="07:00" placeholder="hh:mm" maxlength="5" style="width:6ch;box-sizing:content-box;font-variant-numeric:tabular-nums" title="Time, 24 h – e.g. 07:30"><button class="b sec" id="mWakeTimeBtn" type="button" title="Pick time" style="padding:7px 9px;line-height:0"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></button><input type="time" id="mWakeTimePick" tabindex="-1" style="position:absolute;opacity:0;pointer-events:none;width:1px;height:1px"></span><span id="mWakeDays" class="row" style="margin:0;gap:6px"></span></span>
+        <button class="b sec" id="mWakeAdd" type="button">Add</button>
+      </div>
     </div>
+    <div id="mWakeNoMac" class="mut small hidden">This device has no MAC address – Wake-on-LAN is not possible.</div>
+    <h2 style="margin-top:8px">IP history</h2>
+    <div class="tw" style="max-height:200px;overflow:auto"><table><thead><tr><th>IP</th><th>Since</th><th>Also used by</th></tr></thead><tbody id="mIps"></tbody></table></div>
     <h2 style="margin-top:8px">Statistics</h2>
     <div id="mStats" class="mut small">Loading…</div>
     <div class="grid2" style="margin-top:8px">
@@ -274,7 +334,7 @@ canvas{width:100%;height:220px;display:block}
       <div><div class="mut small">Average per weekday (12 weeks)</div><canvas id="cDevDow" style="height:150px"></canvas></div>
     </div>
     <h2 style="margin-top:16px">Day timeline</h2>
-    <div class="row"><input id="mDateTxt" placeholder="dd-mm-yyyy" maxlength="10" style="width:120px"><button class="b sec" id="mCal" type="button" title="Pick a date" style="padding:7px 9px;line-height:0"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg></button><input type="date" id="mDate" tabindex="-1" style="position:absolute;opacity:0;pointer-events:none;width:1px;height:1px"><button class="b sec" id="mPrev" type="button">◀</button><button class="b sec" id="mNext" type="button">▶</button><span class="mut small" id="mTlSum"></span></div>
+    <div class="row"><input id="mDateTxt" placeholder="dd-mm-yyyy" maxlength="10" style="width:11ch;box-sizing:content-box;font-variant-numeric:tabular-nums"><button class="b sec" id="mCal" type="button" title="Pick a date" style="padding:7px 9px;line-height:0"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg></button><input type="date" id="mDate" tabindex="-1" style="position:absolute;opacity:0;pointer-events:none;width:1px;height:1px"><button class="b sec" id="mPrev" type="button">◀</button><button class="b sec" id="mNext" type="button">▶</button><span class="mut small" id="mTlSum"></span></div>
     <div class="tl" id="mTl"></div>
     <div class="tl-ax" id="mTlAx"></div>
     <div id="mPingBox" class="hidden">
@@ -285,7 +345,7 @@ canvas{width:100%;height:220px;display:block}
     <h2 style="margin-top:16px">Connected time</h2>
     <div class="row"><span class="seg" id="mGroup"></span><span class="mut small" id="mSum"></span></div>
     <canvas id="cDev"></canvas>
-    <h2 style="margin-top:16px">Recent sessions</h2>
+    <h2 style="margin-top:16px">Recent sessions <span class="mut small">(last 24 h – full history in Download CSV)</span></h2>
     <div class="tw" style="max-height:260px;overflow:auto"><table><thead><tr><th>From</th><th>To</th><th class="num">Duration</th></tr></thead><tbody id="mSess"></tbody></table></div>
   </div>
 </div>
@@ -410,16 +470,16 @@ function renderDevices() {
   const q = $("#devSearch").value.toLowerCase(), only = $("#onlyOnline").checked, {k,d} = state.sort;
   const val = x => k==="name" ? dname(x).toLowerCase() : k==="ip" ? x.ip.split(".").map(n=>n.padStart(3,"0")).join(".") :
     k==="since" ? (x.online ? x.online_since : x.last_seen) : (x[k] ?? "");
-  const onlyUnk = $("#onlyUnknown").checked;
+  const onlyUnk = $("#onlyUnknown").checked, onlyRnd = $("#onlyRandom").checked;
   state.shown = null;
-  let list = state.devices.filter(x => (!only || x.online) && (!onlyUnk || !x.approved) && (!q || [dname(x), x.ip, x.mac, x.vendor, x.hostname, x.note].join(" ").toLowerCase().includes(q)));
+  let list = state.devices.filter(x => (!only || x.online) && (!onlyUnk || !x.approved) && (!onlyRnd || x.random_mac) && (!q || [dname(x), x.ip, x.mac, x.vendor, x.hostname, x.note].join(" ").toLowerCase().includes(q)));
   list.sort((a,b) => { const A=val(a), B=val(b); return (A>B?1:A<B?-1:0)*d; });
   state.shown = list;
   const pg = paginate(list, state.devPage, $("#devPager"), p => { state.devPage = p; renderDevices(); }, ui.devices_page_size);
   state.devPage = pg.page;
   $("#devBody").innerHTML = pg.items.map(x => `<tr>
     <td><span class="dot ${x.online?"on":""}"></span>${x.online?"online":"offline"}</td>
-    <td><button class="link" onclick="openDevice(${x.id})">${esc(dname(x))}</button>${x.watch?'<span class="tag">watch</span>':""}${x.ping?'<span class="tag">ping</span>':""}${!x.approved?'<span class="tag unk">unknown</span>':""}${x.random_mac?'<span class="tag rnd" title="Locally administered (random/private) MAC address">random MAC</span>':""}${x.ping_down?'<span class="tag down">ping down</span>':""}${x.alias && x.hostname ? `<div class="mut small">${esc(x.hostname)}</div>`:""}${x.note ? `<div class="mut small" title="${esc(x.note)}">${esc([...x.note].length>10?[...x.note].slice(0,10).join("")+"...":x.note)}</div>`:""}</td>
+    <td><button class="link" onclick="openDevice(${x.id})">${esc(dname(x))}</button>${x.watch?'<span class="tag">watch</span>':""}${x.ping?'<span class="tag">ping</span>':""}${!x.approved?'<span class="tag unk">unknown</span>':""}${x.random_mac?'<span class="tag rnd" title="Locally administered (random/private) MAC address">random MAC</span>':""}${x.ping_down?'<span class="tag down">ping down</span>':""}${x.ip_conflict?'<span class="tag conf" title="Another device answered with the same IP in the same scan">IP conflict</span>':""}${x.wake_scheduled?'<span class="tag" title="Scheduled Wake-on-LAN">wake</span>':""}${x.alias && x.hostname ? `<div class="mut small">${esc(x.hostname)}</div>`:""}${x.note ? `<div class="mut small" title="${esc(x.note)}">${esc([...x.note].length>10?[...x.note].slice(0,10).join("")+"...":x.note)}</div>`:""}</td>
     <td>${esc(x.ip)}</td><td class="mut">${esc(x.mac||"–")}</td><td class="mut">${esc(x.vendor||"–")}</td><td class="mut">${esc(x.network||"–")}</td>
     <td class="num">${dur(x.connected_secs)}</td>
     <td class="mut small">${x.online ? "since " + fdt(x.online_since) + " (" + dur((Date.now()-new Date(x.online_since))/1000) + ")" : ago(x.last_seen)}</td>
@@ -446,7 +506,7 @@ async function saveNet(id) {
 }
 async function delNet(id) {
   if (!confirm("Delete this network? Devices are kept but lose their network assignment.")) return;
-  await api(`/api/networks/${id}`, {method:"DELETE"}); loadNetworks();
+  try { await api(`/api/networks/${id}`, {method:"DELETE"}); loadNetworks(); } catch(e) { msg($("#netMsg"), e.message); }
 }
 
 async function loadSettings() {
@@ -457,6 +517,8 @@ async function loadSettings() {
   state.settings = s;
   for (const k in s) { const i = $("#setForm").elements[k]; if (i) i.value = s[k]; }
   fillUiForm(ui);
+  loadHealth(); loadBackupSettings().catch(e => $("#bkHint").textContent = e.message);
+  loadAutoBackups().catch(e => $("#autoBackups").textContent = e.message);
 }
 function fillUiForm(u) {
   $("#uiForm").elements.devices_page_size.value = u.devices_page_size;
@@ -484,6 +546,19 @@ const isoDay = d => `${d.getFullYear()}-${p2(d.getMonth()+1)}-${p2(d.getDate())}
 const isoToDmy = s => s.split("-").reverse().join("-");
 function setDay(iso) { $("#mDate").value = iso; $("#mDateTxt").value = isoToDmy(iso); }
 // "dd-mm-yyyy" (also . or /) -> Date, or null when invalid (e.g. 31-02-2026)
+// "dd-mm-yyyy hh:mm" (24 h) -> local Date, null when invalid
+function parseDmyHm(txt) {
+  const m = String(txt).trim().match(/^(\d{1,2}[-.\/]\d{1,2}[-.\/]\d{4})[ ,T]+(\d{1,2}):(\d{2})$/);
+  const d = m && parseDmy(m[1]);
+  if (!d || +m[2] > 23 || +m[3] > 59) return null;
+  d.setHours(+m[2], +m[3], 0, 0);
+  return d;
+}
+// native datetime-local value "yyyy-mm-ddThh:mm" -> "dd-mm-yyyy hh:mm"
+function pickToDmyHm(v) {
+  const m = String(v || "").match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  return m ? `${m[3]}-${m[2]}-${m[1]} ${m[4]}:${m[5]}` : null;
+}
 function parseDmy(txt) {
   const m = String(txt).trim().match(/^(\d{1,2})[-.\/](\d{1,2})[-.\/](\d{4})$/);
   const d = m && new Date(+m[3], +m[2]-1, +m[1]);
@@ -550,8 +625,9 @@ async function loadPing() {
     {color:"#a371f7", fmt:v=>v.toFixed(1), labelEvery: Math.max(1, Math.ceil(p.points.length/8))});
 }
 
-async function saveFlags() {
-  await api(`/api/devices/${state.devId}`, {method:"PUT", body:{watch:$("#mWatch").checked, ping:$("#mPing").checked, approved:$("#mApproved").checked}});
+async function saveFlags(e) {
+  try { await api(`/api/devices/${state.devId}`, {method:"PUT", body:{watch:$("#mWatch").checked, ping:$("#mPing").checked, approved:$("#mApproved").checked}}); }
+  catch(err) { if (e && e.target) e.target.checked = !e.target.checked; return alert("Saving failed: " + err.message); }
   const d = state.devices.find(x=>x.id===state.devId); if (d) { d.watch = $("#mWatch").checked; d.ping = $("#mPing").checked; d.approved = $("#mApproved").checked; }
   loadPing(); if (state.tab==="devices") renderDevices();
 }
@@ -559,27 +635,37 @@ async function saveFlags() {
 async function openDevice(id) {
   state.devId = id;
   let d = state.devices.find(x=>x.id===id);
-  if (!d) { const r = await api(`/api/devices?period=${state.devPeriod}`); state.devices = r.devices; d = r.devices.find(x=>x.id===id); }
+  if (!d) {
+    const r = await api(`/api/devices?period=${state.devPeriod}`);
+    if (id !== state.devId) return; // another device was opened meanwhile
+    state.devices = r.devices; d = r.devices.find(x=>x.id===id);
+  }
   if (!d) { alert("This device no longer exists."); refresh(); return; }
   $("#mTitle").textContent = dname(d);
   $("#mAlias").value = d.alias || ""; $("#mNote").value = d.note || "";
   $("#mWatch").checked = !!d.watch; $("#mPing").checked = !!d.ping; $("#mApproved").checked = !!d.approved;
-  const others = (state.devices.length ? state.devices : []).filter(x => x.id !== d.id).sort((a,b)=>dname(a).localeCompare(dname(b)));
-  $("#mMergeTo").innerHTML = `<option value="">– select device –</option>` + others.map(x=>`<option value="${x.id}">${esc(dname(x))} (${esc(x.ip)}, ${esc(x.mac||"no MAC")})</option>`).join("");
   setDay(isoDay(new Date())); loadTimeline(); loadPing();
   $("#mInfo").innerHTML = `${d.online?'<span class="dot on"></span>online':'<span class="dot"></span>offline'} · IP ${esc(d.ip)} · MAC ${esc(d.mac||"–")} · ${esc(d.vendor||"")} ${d.hostname?"· "+esc(d.hostname):""}<br>
     First seen: ${fdt(d.first_seen)} · Last seen: ${fdt(d.last_seen)}
-    ${d.random_mac ? `<br><span style="color:#a371f7">Random / private MAC address</span> – the device (usually a phone) may appear under a new MAC later; merge such duplicates into one device below.` : ""}
-    ${d.extra_macs && d.extra_macs.length ? `<br>Merged MACs: ${d.extra_macs.map(esc).join(", ")}` : ""}`;
+    ${d.random_mac ? `<br><span style="color:#a371f7">Random / private MAC address</span> – the device (usually a phone) may appear under a new MAC later and then shows up as a new device.
+      Tip: turn off <i>private / random MAC</i> for your home Wi-Fi in the phone (Android: Wi-Fi → network → Privacy → <i>Use device MAC</i>; iPhone: Wi-Fi → (i) → <i>Private Wi-Fi Address</i> off). Old duplicates can be removed with <i>Delete shown</i> in the device list or automatically (Settings → cleanup of unknown devices).` : ""}`;
   $("#mCsv").href = `/api/devices/${id}/export.csv`;
+  $("#mSess").innerHTML = `<tr><td colspan="3" class="mut">Loading…</td></tr>`;
+  $("#mIps").innerHTML = `<tr><td colspan="3" class="mut">Loading…</td></tr>`;
+  $("#mWakeBox").classList.toggle("hidden", !d.mac); $("#mWakeNoMac").classList.toggle("hidden", !!d.mac);
+  if (!$("#mWakeAt").value) { const t = new Date(Date.now() + 86400000); $("#mWakeAt").value = `${fdate(t)} 07:00`; }
+  if (d.mac) { $("#mWakeList").innerHTML = `<tr><td colspan="5" class="mut">Loading…</td></tr>`; loadWakes().catch(e => $("#mWakeList").innerHTML = `<tr><td colspan="5">${esc(e.message)}</td></tr>`); }
+  loadIps().catch(e => $("#mIps").innerHTML = `<tr><td colspan="3">${esc(e.message)}</td></tr>`);
   $("#modal").classList.remove("hidden");
   $("#mStats").textContent = "Loading…";
   loadDevStats().catch(e => $("#mStats").textContent = e.message);
   seg($("#mGroup"), [["hour","hourly (24 h)"],["day","daily (30 days)"],["week","weekly (12 wk)"],["month","monthly (12 mo)"]], state.mGroup, v=>{state.mGroup=v; loadDevHist();});
   loadDevHist();
-  const ss = await api(`/api/devices/${id}/sessions`);
+  let ss;
+  try { ss = await api(`/api/devices/${id}/sessions`); }
+  catch(e) { if (id === state.devId) $("#mSess").innerHTML = `<tr><td colspan="3">${esc(e.message)}</td></tr>`; return; }
   if (id !== state.devId) return;
-  $("#mSess").innerHTML = ss.map(s=>`<tr><td>${fdt(s.start)}</td><td>${fdt(s.end)}</td><td class="num">${dur((new Date(s.end)-new Date(s.start))/1000)}</td></tr>`).join("");
+  $("#mSess").innerHTML = !ss.length ? `<tr><td colspan="3" class="mut">No sessions in the last 24 h.</td></tr>` : ss.map(s=>`<tr><td>${fdt(s.start)}</td><td>${fdt(s.end)}</td><td class="num">${dur((new Date(s.end)-new Date(s.start))/1000)}</td></tr>`).join("");
 }
 async function loadDevHist() {
   const id = state.devId, group = state.mGroup;
@@ -591,18 +677,180 @@ async function loadDevHist() {
   barChart($("#cDev"), h.buckets.map(b=>lab(b.t)), vals, {fmt: state.mGroup==="hour" ? (v=>Math.round(v/60)+"m") : hFmt, labelEvery: state.mGroup==="day"?5:state.mGroup==="hour"?3:1});
 }
 
-const LOGKINDS = [["","All"],["NEW","New"],["ONLINE","Online"],["OFFLINE","Offline"],["PING_DOWN","Ping down"],["PING_UP","Ping up"],["MERGE","Merge"],["SYSTEM","System"]];
+const DAYS = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
+// human description of a wake schedule
+function wakeWhen(w) {
+  if (w.kind === "once") return "once · " + fdt(w.once_at);
+  const d = w.days || [];
+  const days = d.length === 7 ? "every day" : d.join(",") === "1,2,3,4,5" ? "Mon–Fri" : d.join(",") === "6,7" ? "Sat, Sun" : d.map(x => DAYS[x-1]).join(", ");
+  return `weekly · ${days} at ${w.time}`;
+}
+async function loadWakes() {
+  const id = state.devId;
+  const ws = await api(`/api/devices/${id}/wake-schedules`);
+  if (id !== state.devId) return;
+  $("#mWakeList").innerHTML = ws.map(w => `<tr><td>${esc(wakeWhen(w))}</td><td class="mut">${w.next_run ? fdt(w.next_run) : "–"}</td><td class="mut">${w.last_run ? fdt(w.last_run) : "–"}</td>
+    <td><input type="checkbox" ${w.enabled?"checked":""} onchange="toggleWake(${w.id}, this)"></td>
+    <td><button class="link" onclick="delWake(${w.id})">delete</button></td></tr>`).join("")
+    || `<tr><td colspan="5" class="mut">No wake schedule</td></tr>`;
+}
+async function toggleWake(wid, el) {
+  try { await api(`/api/wake-schedules/${wid}`, {method:"PUT", body:{enabled: el.checked}}); }
+  catch(e) { alert(e.message); }
+  loadWakes();
+}
+async function delWake(wid) {
+  if (!confirm("Delete this wake schedule?")) return;
+  try { await api(`/api/wake-schedules/${wid}`, {method:"DELETE"}); } catch(e) { alert(e.message); }
+  loadWakes(); loadDevices();
+}
+// request body for a new wake schedule from the form; throws with a message on invalid input
+function wakeBody(kind, at, time, days, now = new Date()) {
+  if (kind === "once") {
+    if (!String(at || "").trim()) throw new Error("Enter a date and time (dd-mm-yyyy hh:mm)");
+    const d = parseDmyHm(at);
+    if (!d) throw new Error("Invalid date and time – use dd-mm-yyyy hh:mm (24 h)");
+    if (d <= now) throw new Error("The wake time must be in the future");
+    return {once_at: d.toISOString()};
+  }
+  time = String(time || "").trim();
+  if (/^\d:\d\d$/.test(time)) time = "0" + time;
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new Error("Enter a time hh:mm (24 h)");
+  if (!days.length) throw new Error("Select at least one day");
+  return {time, days};
+}
+state.wakeKind = "once";
+async function addWake() {
+  let body;
+  try { body = wakeBody(state.wakeKind, $("#mWakeAt").value, $("#mWakeTime").value, [...document.querySelectorAll("#mWakeDays input:checked")].map(i => +i.value)); }
+  catch(e) { return alert(e.message); }
+  try { await api(`/api/devices/${state.devId}/wake-schedules`, {method:"POST", body}); toast("Wake schedule added"); loadWakes(); loadDevices(); }
+  catch(e) { alert("Could not add: " + e.message); }
+}
+async function loadIps() {
+  const id = state.devId;
+  const ips = await api(`/api/devices/${id}/ips`);
+  if (id !== state.devId) return;
+  $("#mIps").innerHTML = ips.map(x => `<tr><td>${esc(x.ip)}</td><td class="mut">${fdt(x.since)}</td><td class="mut" style="white-space:normal">${x.also_used_by.length ? x.also_used_by.map(esc).join(", ") : "–"}</td></tr>`).join("")
+    || `<tr><td colspan="3" class="mut">No IP changes recorded yet</td></tr>`;
+}
+async function loadHealth() {
+  const r = await fetch("/api/health"); const h = await r.json().catch(() => ({}));
+  const ok = r.ok;
+  $("#healthBox").innerHTML = `<span class="dot ${ok?"on":""}"></span><b>${ok ? "OK" : "Problem"}</b> · database ${h.db ? "OK" : "unreachable"} · scanning ${esc(h.scanning || "–")}
+    ${h.last_scan ? `<br>Last scan: ${fdt(h.last_scan)} (${ago(h.last_scan)})` : ""}<br>Version ${esc(h.version || "?")}`;
+}
+const BK_FREQS = [["daily","Daily"],["weekly","Weekly"],["monthly","Monthly"],["never","Never"]];
+async function loadBackupSettings() {
+  const b = await api("/api/backup-settings");
+  state.bk = b;
+  seg($("#bkFreq"), BK_FREQS, b.frequency, v => saveBackup({frequency: v}));
+  if (document.activeElement !== $("#bkDir")) $("#bkDir").value = b.dir;
+  const hs = $("#bkHist");
+  if (![...hs.options].some(o => +o.value === b.history_days)) hs.add(new Option(`Last ${b.history_days} days`, b.history_days));
+  hs.value = String(b.history_days);
+  $("#bkHint").textContent = bkHint(b);
+}
+// one line explaining what happens with the current settings
+function bkHint(b) {
+  if (b.frequency === "never") return "Automatic backup is off.";
+  const when = {daily:"every day", weekly:"once a week", monthly:"once a month"}[b.frequency];
+  const hist = b.history_days ? `history of the last ${b.history_days} days` : "the whole history";
+  return `A backup archive with ${hist} is written ${when} to ${b.dir}${b.custom_dir ? "" : " (default)"}. Backups are never deleted automatically – remove old ones yourself when you no longer need them.`;
+}
+async function saveBackup(body) {
+  try { state.bk = await api("/api/backup-settings", {method:"PUT", body}); toast("Backup settings saved"); }
+  catch(e) { toast(e.message, true); }
+  await loadBackupSettings().catch(() => {});
+  loadAutoBackups().catch(e => $("#autoBackups").textContent = e.message);
+}
+async function openDirs(path) {
+  try {
+    const r = await api("/api/fs/dirs" + (path ? "?path=" + encodeURIComponent(path) : ""));
+    state.dirPath = r.path; state.dirParent = r.parent;
+    $("#dirPath").value = r.path;
+    $("#dirUp").disabled = !r.parent;
+    $("#dirInfo").innerHTML = r.writable ? '<span style="color:var(--ok)">writable</span>' : '<span style="color:var(--warn)">not writable – choose another directory</span>';
+    $("#dirList").innerHTML = r.dirs.map(d => `<tr><td><button class="link" data-d="${esc(d)}">${FOLDER_SVG} ${esc(d)}</button></td></tr>`).join("") || `<tr><td class="mut">No sub-directories</td></tr>`;
+  } catch(e) { $("#dirInfo").textContent = e.message; }
+}
+// folder icon as SVG: emoji need a colour-emoji font, which servers / minimal systems often lack
+const FOLDER_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
+const joinPath = (a, b) => (a.endsWith("/") ? a : a + "/") + b;
+// "New folder" name: one path segment, no slashes or dots-only names
+const validFolder = n => /^[^\/\\\0]{1,100}$/.test(n) && n !== "." && n !== "..";
+const fsize = b => b < 1024 ? b + " B" : b < 1048576 ? (b/1024).toFixed(1) + " kB" : (b/1048576).toFixed(1) + " MB";
+async function loadAutoBackups() {
+  const r = await api("/api/backups");
+  $("#autoBackups").innerHTML = (r.files.length
+    ? `<table>${r.files.map(f => `<tr><td>${esc(isoToDmy(f.date))}</td><td class="mut">${esc(f.kind)}</td><td class="num mut">${fsize(f.size)}</td>
+        <td><a href="/api/backups/${encodeURIComponent(f.name)}" download>download</a> · <button class="link" data-restore="${esc(f.name)}">restore</button></td></tr>`).join("")}</table>`
+    : "No backup in this directory yet.") + `<div class="mut small" style="margin-top:4px">Files in ${esc(r.dir)}</div>`;
+}
+// result line of a restore
+function restoreSummary(r) {
+  let t = `Restored: ${r.devices_new} new + ${r.devices_updated} updated device(s), ${r.networks} network(s), ${r.settings} setting(s), ${r.wake_schedules} wake schedule(s)`;
+  if (r.history) { const h = r.history; t += `; history: ${h.presence} session(s), ${h.ping_results} ping result(s), ${h.ip_history} IP change(s), ${h.scans} scan(s), ${h.events} log line(s), ${h.users} user(s)`; }
+  if (r.skipped && r.skipped.length) t += ` – skipped: ${r.skipped.join(", ")}`;
+  return t;
+}
+async function afterRestore(r) {
+  const el = $("#restoreMsg"); el.textContent = restoreSummary(r); el.className = "msg ok"; // stays visible
+  await loadUi(); loadNetworks(); loadSettings();
+}
+async function restoreStored(name) {
+  if (!confirm(`Restore ${name}?\nNames, notes, flags, settings, wake schedules and user passwords are overwritten; missing history is added (existing history is kept).`)) return;
+  try { afterRestore(await api(`/api/backups/${encodeURIComponent(name)}/restore`, {method:"POST"})); }
+  catch(e) { msg($("#restoreMsg"), "Restore failed: " + e.message); }
+}
+// ZIP archives start with "PK\x03\x04"
+const isZip = bytes => bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 3 && bytes[3] === 4;
+async function restoreFile(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (isZip(bytes)) {
+    if (!confirm(`Restore the archive ${file.name} (${fsize(file.size)})?\nNames, notes, flags, settings, wake schedules and user passwords are overwritten; missing history is added (existing history is kept).`)) return;
+    try {
+      const r = await fetch("/api/restore", {method:"POST", credentials:"same-origin", headers:{"Content-Type":"application/zip"}, body:bytes});
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+      afterRestore(j);
+    } catch(e) { msg($("#restoreMsg"), "Restore failed: " + e.message); }
+    return;
+  }
+  let data;
+  try { data = JSON.parse(new TextDecoder().decode(bytes)); } catch { return msg($("#restoreMsg"), "The file is neither a backup archive (.zip) nor a JSON backup"); }
+  if (data.app !== "devices-monitor") return msg($("#restoreMsg"), "This is not a Devices Monitor backup file");
+  if (!confirm(`Restore settings backup from ${data.exported_at ? fdt(data.exported_at) : "unknown date"}?\n${(data.devices||[]).length} device(s), ${(data.networks||[]).length} network(s). Names, notes, flags, settings and wake schedules are overwritten; history is kept.`)) return;
+  try { afterRestore(await api("/api/restore", {method:"POST", body:data})); }
+  catch(e) { msg($("#restoreMsg"), "Restore failed: " + e.message); }
+}
+
+const LOGKINDS = [["","All"],["NEW","New"],["ONLINE","Online"],["OFFLINE","Offline"],["PING_DOWN","Ping down"],["PING_UP","Ping up"],["IP_CHANGE","IP change"],["WAKE","Wake"],["SYSTEM","System"]];
 state.logKind = "";
 async function loadLog() {
+  // all devices (not only the current network filter) to link log entries; refreshed at most once a minute
+  const devs = (!state.logDevsAt || Date.now() - state.logDevsAt > 60000)
+    ? api("/api/devices?period=day").then(d => { state.logDevices = d.devices; state.logDevsAt = Date.now(); }).catch(() => {}) : null;
   const r = await api(`/api/log?limit=5000&kind=${state.logKind}&q=${encodeURIComponent($("#logSearch").value)}`);
+  await devs;
   $("#logFile").textContent = "File: " + r.file;
   state.logEntries = r.entries; renderLog();
+}
+// device a log message is about: MAC, then "#id", then IP in parentheses / after "IP "
+function logDevice(m, devices) {
+  const mac = (m.match(/\b([0-9A-F]{2}(?::[0-9A-F]{2}){5})\b/i) || [])[1];
+  if (mac) { const d = devices.find(x => x.mac && x.mac.toUpperCase() === mac.toUpperCase()); if (d) return d.id; }
+  const hash = (m.match(/device #(\d+)/) || [])[1];
+  if (hash && devices.some(x => x.id === +hash)) return +hash;
+  const ip = (m.match(/\((\d{1,3}(?:\.\d{1,3}){3})\)/) || m.match(/\bIP (\d{1,3}(?:\.\d{1,3}){3})\b/) || [])[1];
+  if (ip) { const c = devices.filter(x => x.ip === ip); if (c.length === 1) return c[0].id; }
+  return null;
 }
 function renderLog() {
   const pg = paginate(state.logEntries || [], state.logPage, $("#logPager"), p => { state.logPage = p; renderLog(); }, ui.log_page_size);
   state.logPage = pg.page;
-  $("#logBody").innerHTML = pg.items.map(e=>`<tr><td class="mut">${esc(e.ts)}</td><td class="k-${esc(e.kind)}">${esc(e.kind)}</td><td style="white-space:normal">${esc(e.msg)}</td></tr>`).join("")
-    || `<tr><td colspan="3" class="mut">No entries</td></tr>`;
+  $("#logBody").innerHTML = pg.items.map(e=>`<tr><td class="mut">${esc(e.ts)}</td><td class="k-${esc(e.kind)}">${esc(e.kind)}</td><td style="white-space:normal">${esc(e.msg)}</td><td>${(id => id ? `<button class="link" onclick="openDevice(${id})">device</button>` : "")(logDevice(e.msg, state.logDevices || state.devices))}</td></tr>`).join("")
+    || `<tr><td colspan="4" class="mut">No entries</td></tr>`;
 }
 
 function showTab(t) {
@@ -636,7 +884,10 @@ $("#loginForm").onsubmit = async e => {
 $("#logoutBtn").onclick = async () => { await api("/api/logout", {method:"POST"}).catch(()=>{}); showLogin(); };
 $("#nav").onclick = e => e.target.dataset.tab && showTab(e.target.dataset.tab);
 $("#netFilter").onchange = refresh;
-$("#scanBtn").onclick = async () => { await api("/api/scan", {method:"POST"}); $("#lastScan").textContent = "scanning…"; setTimeout(refresh, 8000); };
+$("#scanBtn").onclick = async () => {
+  try { await api("/api/scan", {method:"POST"}); $("#lastScan").textContent = "scanning…"; setTimeout(refresh, 8000); }
+  catch(e) { toast("Scan failed: " + e.message, true); }
+};
 const devFilter = () => { state.devPage = 1; renderDevices(); };
 $("#devSearch").oninput = devFilter; $("#onlyOnline").onchange = devFilter;
 document.querySelectorAll("th[data-s]").forEach(th => th.onclick = () => {
@@ -653,7 +904,7 @@ $("#setForm").onsubmit = e => e.preventDefault();
 $("#setForm").onchange = async e => {
   const f = $("#setForm").elements, el = e.target;
   if (!el.checkValidity()) { toast(`${el.closest("label").firstChild.textContent.trim()}: allowed ${el.min}–${el.max}`, true); el.value = state.settings[el.name]; return; }
-  const body = {scan_interval:+f.scan_interval.value, offline_after_misses:+f.offline_after_misses.value, retention_days:+f.retention_days.value, ping_interval:+f.ping_interval.value, ping_fail_threshold:+f.ping_fail_threshold.value};
+  const body = {scan_interval:+f.scan_interval.value, offline_after_misses:+f.offline_after_misses.value, retention_days:+f.retention_days.value, ping_interval:+f.ping_interval.value, ping_fail_threshold:+f.ping_fail_threshold.value, cleanup_unknown_days:+f.cleanup_unknown_days.value};
   try { await api("/api/settings", {method:"PUT", body}); state.settings = {...state.settings, ...body}; toast("Saved"); }
   catch (err) { toast(err.message, true); el.value = state.settings[el.name]; }
 };
@@ -669,21 +920,63 @@ async function wake(id) {
 }
 $("#mWake").onclick = () => wake(state.devId);
 $("#mWatch").onchange = saveFlags; $("#mApproved").onchange = saveFlags;
-$("#onlyUnknown").onchange = devFilter;
+$("#onlyUnknown").onchange = devFilter; $("#onlyRandom").onchange = devFilter;
+$("#deleteShown").onclick = async () => {
+  const ids = (state.shown || []).map(x => x.id);
+  if (!ids.length) return alert("No devices in the current list.");
+  if (!confirm(`Delete ${ids.length} shown device(s) including their history?\nUse the filters (e.g. random MAC only + unknown only) to select duplicates first.`)) return;
+  try { const r = await api("/api/devices/delete", {method:"POST", body:{ids}}); toast(`${r.deleted} device(s) deleted`); loadDevices(); }
+  catch(e) { alert("Delete failed: " + e.message); }
+};
+seg($("#mWakeKind"), [["once","Once"],["weekly","Weekly"]], "once", v => { state.wakeKind = v; $("#mWakeOnce").classList.toggle("hidden", v!=="once"); $("#mWakeWeekly").classList.toggle("hidden", v!=="weekly"); });
+$("#mWakeDays").innerHTML = DAYS.map((d,i) => `<label class="chk small"><input type="checkbox" value="${i+1}" ${i<5?"checked":""}>${d}</label>`).join("");
+$("#mWakeAdd").onclick = addWake;
+// picker buttons: open the native picker, write the value back in dd-mm-yyyy hh:mm / hh:mm (24 h)
+function openPicker(el) { try { el.showPicker(); } catch { el.focus(); el.click(); } }
+$("#mWakeAtBtn").onclick = () => {
+  const d = parseDmyHm($("#mWakeAt").value);
+  if (d) $("#mWakeAtPick").value = `${isoDay(d)}T${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  openPicker($("#mWakeAtPick"));
+};
+$("#mWakeAtPick").onchange = e => { const v = pickToDmyHm(e.target.value); if (v) $("#mWakeAt").value = v; };
+$("#mWakeTimeBtn").onclick = () => {
+  const t = $("#mWakeTime").value.trim(); if (/^\d{1,2}:\d{2}$/.test(t)) $("#mWakeTimePick").value = t.padStart(5, "0");
+  openPicker($("#mWakeTimePick"));
+};
+$("#mWakeTimePick").onchange = e => { if (/^\d{2}:\d{2}/.test(e.target.value)) $("#mWakeTime").value = e.target.value.slice(0, 5); };
+$("#restoreBtn").onclick = () => $("#restoreFile").click();
+$("#autoBackups").onclick = e => { const b = e.target.closest("button[data-restore]"); if (b) restoreStored(b.dataset.restore); };
+$("#bkDir").onchange = e => saveBackup({dir: e.target.value.trim()});
+$("#bkDirDef").onclick = () => saveBackup({dir: ""});
+$("#bkHist").onchange = e => saveBackup({history_days: +e.target.value});
+$("#bkNow").onclick = async () => {
+  $("#bkNow").disabled = true;
+  try { const r = await api("/api/backups/run", {method:"POST"}); toast(`Backup written: ${r.name} (${fsize(r.size)})`); loadAutoBackups(); }
+  catch(e) { toast(e.message, true); }
+  $("#bkNow").disabled = false;
+};
+$("#bkDirBtn").onclick = () => { $("#dirNew").value = ""; $("#dirModal").classList.remove("hidden"); openDirs($("#bkDir").value.trim()); };
+$("#dirClose").onclick = () => $("#dirModal").classList.add("hidden");
+$("#dirModal").onclick = e => { if (e.target.id === "dirModal") $("#dirModal").classList.add("hidden"); };
+$("#dirUp").onclick = () => state.dirParent && openDirs(state.dirParent);
+$("#dirPath").onkeydown = e => { if (e.key === "Enter") openDirs($("#dirPath").value.trim()); };
+$("#dirList").onclick = e => { const d = e.target.closest("button[data-d]"); if (d) openDirs(joinPath(state.dirPath, d.dataset.d)); };
+$("#dirSelect").onclick = async () => {
+  const n = $("#dirNew").value.trim();
+  if (n && !validFolder(n)) return toast("Invalid folder name", true);
+  const dir = n ? joinPath(state.dirPath, n) : state.dirPath;
+  $("#dirModal").classList.add("hidden");
+  await saveBackup({dir});
+};
+$("#restoreFile").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) restoreFile(f); };
 $("#tUnknownTile").onclick = () => { $("#onlyUnknown").checked = true; state.devPage = 1; showTab("devices"); };
 $("#approveShown").onclick = async () => {
   const ids = (state.shown || []).filter(x => !x.approved).map(x => x.id);
   if (!ids.length) return alert("No unknown devices in the current list.");
   if (!confirm(`Mark ${ids.length} shown device(s) as known / approved?`)) return;
-  await api("/api/devices/approve", {method:"POST", body:{ids, approved:true}}); loadDevices();
+  try { await api("/api/devices/approve", {method:"POST", body:{ids, approved:true}}); loadDevices(); } catch(e) { alert("Approve failed: " + e.message); }
 };
-$("#mMerge").onclick = async () => {
-  const into = +$("#mMergeTo").value; if (!into) return alert("Select the device to merge into.");
-  const target = $("#mMergeTo").selectedOptions[0].textContent;
-  if (!confirm(`Merge "${$("#mTitle").textContent}" into "${target}"?\nHistory and ping data are moved, this device entry is removed and its MAC will be counted for the target device from now on.`)) return;
-  try { await api(`/api/devices/${state.devId}/merge`, {method:"POST", body:{into}}); $("#modal").classList.add("hidden"); await loadDevices(); openDevice(into); }
-  catch(e) { alert("Merge failed: " + e.message); }
-}; $("#mPing").onchange = saveFlags;
+$("#mPing").onchange = saveFlags;
 $("#mDate").onchange = () => { setDay($("#mDate").value); loadTimeline(); };
 $("#mDateTxt").onchange = dmyInput; $("#mDateTxt").onkeydown = e => { if (e.key==="Enter") dmyInput(); };
 $("#mCal").onclick = () => { try { $("#mDate").showPicker(); } catch { $("#mDate").focus(); } };
@@ -696,15 +989,22 @@ for (const [name, label, pageKey] of [["devices_page_size","Devices rows per pag
     if (n !== ui[name]) saveUi({[name]: n}, label, pageKey);
   };
 }
-document.addEventListener("keydown", e => { if (e.key==="Escape") { $("#pwModal").classList.add("hidden"); $("#modal").classList.add("hidden"); } });
+document.addEventListener("keydown", e => { if (e.key==="Escape") { $("#dirModal").classList.add("hidden"); $("#pwModal").classList.add("hidden"); $("#modal").classList.add("hidden"); } });
 $("#csvBtn").onclick = () => { location.href = `/api/export.csv?period=${state.devPeriod}${netParam()}`; };
 seg($("#logKind"), LOGKINDS, "", v=>{state.logKind=v; state.logPage=1; loadLog();});
 $("#logRefresh").onclick = loadLog;
 let logT; $("#logSearch").oninput = () => { clearTimeout(logT); logT = setTimeout(() => { state.logPage = 1; loadLog(); }, 300); };
 $("#mClose").onclick = () => $("#modal").classList.add("hidden");
 $("#modal").onclick = e => { if (e.target.id==="modal") $("#modal").classList.add("hidden"); };
-$("#mSave").onclick = async () => { await api(`/api/devices/${state.devId}`, {method:"PUT", body:{alias:$("#mAlias").value, note:$("#mNote").value}}); $("#modal").classList.add("hidden"); refresh(); };
-$("#mDelete").onclick = async () => { if (!confirm("Delete this device including its history?")) return; await api(`/api/devices/${state.devId}`, {method:"DELETE"}); $("#modal").classList.add("hidden"); refresh(); };
+$("#mSave").onclick = async () => {
+  try { await api(`/api/devices/${state.devId}`, {method:"PUT", body:{alias:$("#mAlias").value, note:$("#mNote").value}}); $("#modal").classList.add("hidden"); refresh(); }
+  catch(e) { alert("Save failed: " + e.message); }
+};
+$("#mDelete").onclick = async () => {
+  if (!confirm("Delete this device including its history?")) return;
+  try { await api(`/api/devices/${state.devId}`, {method:"DELETE"}); $("#modal").classList.add("hidden"); refresh(); }
+  catch(e) { alert("Delete failed: " + e.message); }
+};
 let resizeT; window.addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTimeout(() => state.tab==="overview" && loadOverview(), 300); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("#app").classList.contains("hidden")) refresh(); });
 setInterval(() => { if (!document.hidden && !$("#app").classList.contains("hidden") && state.tab!=="settings" && state.tab!=="networks" && $("#modal").classList.contains("hidden")) refresh(); }, 30000);

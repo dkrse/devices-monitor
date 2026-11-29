@@ -16,10 +16,15 @@ Written in **Rust** (Axum + SQLx), stores data in **PostgreSQL**, runs in **Dock
 - **Device detail**: custom name, note, **complete statistics** (connected time & availability per period, sessions, active days, hour-of-day and weekday profiles, ping), hourly / daily / weekly / monthly history, **day timeline** (00–24 h), recent sessions and **per-device CSV download**.
 - **Statistics**: online now, known / new / unknown devices, online devices in the last 24 h, activity by hour of day, devices and connected hours per day, longest connected devices, vendors.
 - **Known / unknown devices** – new devices are flagged until you approve them.
-- **Random (private) MAC detection** and **merging** of duplicate devices (phones rotating their MAC).
-- **Event log** (`events.log` + *Log* tab): new device, online / offline of watched devices, ping down / up, merges.
+- **Random (private) MAC detection**, filter *random MAC only*, **bulk delete** of shown devices and optional **automatic cleanup** of unknown devices not seen for N days.
+- **IP history** per device (with other devices that used the same IP), `IP_CHANGE` log events and an **IP conflict** tag when two MACs answer with the same IP in one scan.
+- **Event log** (`events.log` + *Log* tab): new device, online / offline of watched devices, ping down / up, IP change, wake, scan stalled / resumed.
 - **Ping monitoring** for selected devices: latency, availability for 24 h / 7 d / 30 d, down / up events.
-- **Wake-on-LAN**.
+- **Wake-on-LAN** – manual, **once at a date and time** or **weekly** (time + days of the week). A wake more than 10 min late (app was down) is skipped.
+- **Backup / restore** as a **ZIP archive** with everything: settings, names, notes, flags, networks, wake schedules, user accounts (password hashes) and the history of a chosen period (sessions, ping results, IP history, scans, event log). Restore from an uploaded file or directly from a stored backup; missing history is added, existing data is kept, restoring twice changes nothing.
+- **Automatic backup** daily / weekly (default) / monthly / never into a directory chosen in Settings (server-side directory picker; default `/data/backups` or `BACKUP_DIR`). History period: last 7 / 30 / 90 / 365 days or everything. Backups are **never deleted automatically**. In Docker only mounted directories (e.g. `/data`) survive a rebuild.
+- **Log → device**: log entries link to the device they are about (by MAC, device id or IP).
+- **Health check** `/api/health` (public, HTTP 200 / 503) and a **scan watchdog** that logs when scanning stalls.
 - **CSV export** (opens correctly in Excel, formula-injection safe).
 - **Light / dark theme**, accent colour presets, pagination with separate rows per page for devices and log.
 - Login with password change, dates in `dd-mm-yyyy` format.
@@ -28,11 +33,14 @@ Written in **Rust** (Axum + SQLx), stores data in **PostgreSQL**, runs in **Dock
 
 | | |
 |---|---|
-| ![Devices](docs/screenshots/03-devices.png) **Devices** – status, connected time, badges (watch, ping, unknown, random MAC, ping down), pagination | ![Device detail](docs/screenshots/04-device-detail.png) **Device detail** – complete statistics, CSV download, timeline, ping, history |
-| ![Device statistics](docs/screenshots/05-device-statistics.png) **Statistics of a workday device** – hour-of-day / weekday profile, day timeline, sessions | ![Log](docs/screenshots/07-log.png) **Event log** with pagination |
-| ![Networks](docs/screenshots/06-networks.png) **Networks** | ![Settings](docs/screenshots/08-settings.png) **Settings** – saved automatically, theme, accent colour, rows per page |
-| ![Light theme](docs/screenshots/10-light-theme.png) **Light theme** (violet accent) | ![Change password](docs/screenshots/09-change-password.png) **Change password** |
-| ![Login](docs/screenshots/01-login.png) **Sign in** | |
+| ![Devices](docs/screenshots/03-devices.png) **Devices** – status, connected time, badges (watch, ping, wake, unknown, random MAC, IP conflict, ping down), filters *unknown / random MAC only*, *Approve / Delete shown* | ![Device detail](docs/screenshots/04-device-detail.png) **Device detail** of a phone with a random MAC – actions, tip to turn off the private MAC, wake schedule, **IP history** with other devices that used the same IP, statistics |
+| ![Device statistics](docs/screenshots/05-device-statistics.png) **Statistics of a workday device** – wake schedules, hour-of-day / weekday profile, day timeline, connected time, recent sessions (24 h) | ![Wake schedule](docs/screenshots/11-wake-schedule.png) **Scheduled Wake-on-LAN** – once (`dd-mm-yyyy hh:mm`) or weekly (time + days), next / last run |
+| ![Log](docs/screenshots/07-log.png) **Event log** – new device, online / offline, ping, IP change, wake, system; *device* link opens the device | ![Settings](docs/screenshots/08-settings.png) **Settings** – scanning, cleanup of unknown devices, status (health), backup, account, appearance |
+| ![Backup](docs/screenshots/12-backup.png) **Backup** – ZIP archive with everything, daily / weekly / monthly / never, history period, stored backups with download / restore | ![Directory picker](docs/screenshots/13-directory-picker.png) **Choosing the backup directory** on the server |
+| ![Networks](docs/screenshots/06-networks.png) **Networks** | ![Light theme](docs/screenshots/10-light-theme.png) **Light theme** (violet accent) |
+| ![Change password](docs/screenshots/09-change-password.png) **Change password** | ![Login](docs/screenshots/01-login.png) **Sign in** |
+
+Screenshots use fictional demo data; IP addresses and MACs are masked.
 
 ## Quick start
 
@@ -113,7 +121,6 @@ Axum API + single-page UI (static/index.html)
 
 - A device is *online* while it was seen within `scan interval × missed scans + 15 s`.
 - Connected time = sum of session overlaps with the selected period.
-- Merged MAC addresses are stored in `device_aliases`, so a rotating private MAC keeps counting for the same device.
 
 ## API
 
@@ -128,8 +135,20 @@ All endpoints (except `POST /api/login` and `/`) require the session cookie.
 | GET | `/api/devices/:id/timeline?date=YYYY-MM-DD` | sessions of one day |
 | GET | `/api/devices/:id/sessions`, `/api/devices/:id/ping` | sessions, ping statistics |
 | GET | `/api/devices/:id/stats`, `/api/devices/:id/export.csv` | complete device statistics (JSON / CSV) |
-| POST | `/api/devices/:id/wake`, `/api/devices/:id/merge` `{into}` | Wake-on-LAN, merge |
+| POST | `/api/devices/:id/wake` | Wake-on-LAN |
 | POST | `/api/devices/approve` `{ids, approved}` | bulk approve |
+| POST | `/api/devices/delete` `{ids}` | bulk delete |
+| GET | `/api/devices/:id/ips` | IP history |
+| GET / POST | `/api/devices/:id/wake-schedules` `{once_at}` or `{time:"HH:MM", days:[1..7]}` | wake schedules (1 = Mon) |
+| PUT / DELETE | `/api/wake-schedules/:id` `{enabled}` | enable / disable, delete |
+| GET | `/api/backup.zip?days=N` | full backup archive (0 = whole history) |
+| GET / POST | `/api/backup`, `/api/restore` | settings-only JSON / restore (`application/zip` or `application/json`) |
+| POST | `/api/backups/:name/restore` | restore a stored backup |
+| GET | `/api/backups`, `/api/backups/:name` | automatic backups: list / download |
+| GET / PUT | `/api/backup-settings` `{frequency, dir, history_days}` | automatic backup settings |
+| POST | `/api/backups/run` | write a backup now |
+| GET | `/api/fs/dirs?path=` | directory picker (sub-directories on the server) |
+| GET (public) | `/api/health` | 200 OK / 503 (DB down or scanning stalled) |
 | GET | `/api/stats`, `/api/export.csv`, `/api/log`, `/api/log/download` | statistics, CSV, log |
 | GET / POST / PUT / DELETE | `/api/networks[/:id]`, `/api/settings`, `/api/scan` | configuration |
 | GET (public) / PUT | `/api/ui` | theme, accent colour, rows per page |
@@ -138,7 +157,7 @@ All endpoints (except `POST /api/login` and `/`) require the session cookie.
 
 ```bash
 ./run-tests.sh            # frontend helper tests (node) + unit + integration tests (rust container)
-./run-tests.sh merge      # filter by test name
+./run-tests.sh ping       # filter by test name
 ```
 
 Integration tests use a separate database `devices_test` (created automatically, **wiped on every test**). They cover authentication, networks, MAC-based identity, sessions and connected time, statistics, timeline, ping statistics and alerts, approval, merging, CSV, event log, settings and a performance guard with one year of synthetic history.

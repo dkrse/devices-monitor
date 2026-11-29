@@ -3,6 +3,74 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.15.0] – 2026-11-29 — Full backup archive
+
+### Added
+- **Backup = ZIP archive with everything**: `manifest.json`, `config.json` (names, notes, flags, networks, settings, wake schedules), `users.json` (Argon2 password hashes), `presence.csv`, `ping_results.csv`, `ip_history.csv`, `scans.csv`, `events.log`.
+- **History period** of the backup: last 7 / 30 / 90 / 365 days or everything (default). The IP a device had at the start of the period is included.
+- Restore of archives (upload or directly from the list of stored backups): configuration is overwritten, **missing history is added** (overlapping sessions and rows with the same time are skipped), event log lines are merged in time order, restoring twice adds nothing. Invalid lines are skipped and reported; archives of a newer format and non-Argon2 password hashes are refused.
+- `GET /api/backup.zip?days=N`, `POST /api/backups/:name/restore`.
+
+### Changed
+- Automatic backups write `auto-backup-YYYY-MM-DD.zip`; default frequency is **weekly**.
+- **Backups are never deleted automatically** – the "backups to keep" setting is removed.
+- *Download backup* downloads the archive; `GET /api/backup` still returns the settings-only JSON.
+- No emoji in the UI (they need a colour-emoji font that servers and minimal systems often lack): the *wake* badge in the device list is plain text, the directory picker uses an SVG folder icon.
+
+### Documentation
+- New screenshots of all pages (fictional demo data, IPs / MACs masked), new ones for the wake schedule, backup and directory picker; README features, API table and screenshot captions updated.
+
+## [0.14.0] – 2026-11-29 — Backup frequency and directory, review fixes
+
+### Added
+- **Automatic backup: daily / weekly / monthly / never** (weekly = ISO week, monthly = calendar month) and a **chosen directory** – server-side directory picker (navigate, new folder) or typed path; validated (absolute, writable). *Back up now* button, *Default* resets the directory. Frequency and number to keep are part of the backup file, the directory is not (server specific). 0.13 setting `backup_keep = 0` is read as *never*.
+- **Cross-site request protection**: changing requests with `Sec-Fetch-Site` other than same-origin, or a foreign `Origin`, are rejected (403); restore requires `Content-Type: application/json`.
+
+### Fixed
+- Ticking *approved* / *watch* in the device dialog reset the *ping down* state (and logged a second PING_DOWN later).
+- Device dialog could show (and then save) the wrong device after opening two devices quickly.
+- A MAC answering on two IPs in one scan logged IP_CHANGE twice per scan.
+- Long scan rounds (several networks, 1 missed scan allowed) split presence sessions and made watched devices flap; the online grace now includes the last scan round duration.
+- Restore: watched devices got no initial state (spurious ONLINE event), non-normalised `network_cidr` left devices without a network, invalid IPs were accepted.
+- Re-enabling a weekly wake right after its time ran it immediately.
+- Saving settings without the ping fields reset them to 30 s / 3.
+- One failed ping task dropped the rest of the round's results.
+- Failed saves of flags, sessions loading, scan, approve and network delete were silent.
+- `TZ` is set before the async runtime starts its threads.
+
+## [0.13.0] – 2026-11-29 — Automatic backup, log links
+
+### Added
+- **Automatic daily backup** (JSON, same format as the manual backup) to `/data/backups` (env `BACKUP_DIR`), written atomically; the newest N are kept (setting, default 7, 0 = off). List + download in Settings → Backup. A failure is logged once.
+- **Log → device**: every log entry about a device has a *device* link that opens its detail (matched by MAC, `device #id` or a unique IP).
+
+## [0.12.0] – 2026-11-29 — Scheduled wake, backup, health, IP history
+
+### Added
+- **Scheduled Wake-on-LAN** in the device dialog: once at a date and time, or weekly (time + days of the week). Shows next / last run; a wake more than 10 min late is skipped; `WAKE` log events (manual wakes are logged too).
+- **IP history** per device with the other devices that used the same IP; `IP_CHANGE` log events; **IP conflict** tag when two MACs answer with the same IP in one scan.
+- **Random-MAC duplicates**: *random MAC only* filter, *Delete shown* (bulk delete), setting *Delete unknown devices not seen for N days* (0 = off; approved / watched / pinged / scheduled devices are kept) and a tip how to turn off the private MAC on the phone.
+- **Backup / restore** (Settings): JSON with names, notes, flags, networks, settings, UI preferences and wake schedules; restore keeps history and is idempotent.
+- **Health check** `GET /api/health` (public, 200 / 503) + status card in Settings; **scan watchdog** logs *Scanning stalled* / *Scanning resumed*.
+
+### Changed
+- Device dialog: action buttons aligned to the right.
+- Wake schedule inputs use the app format `dd-mm-yyyy hh:mm` and `hh:mm` (24 h) instead of the browser date/time pickers.
+
+## [0.11.0] – 2026-11-29 — Merge removed
+
+### Changed
+- Device dialog: **Recent sessions** shows only the last 24 h (with loading / empty state); the full history stays in *Download CSV*.
+- Device dialog: action buttons in one row – Delete, Wake (WoL), Download CSV, Close.
+
+### Fixed
+- Saving name/note or deleting a device failed silently on an error – now an alert is shown.
+- Sessions of the previously opened device were briefly shown when opening another one.
+- `GET /api/devices/:id/sessions` returned `[]` for a non-existent device instead of 404.
+
+### Removed
+- **Device merge** (UI button, `POST /api/devices/:id/merge`, `MERGE` log kind, merged-MAC aliases). Every MAC is always its own device; the `device_aliases` table is dropped on startup.
+
 ## [0.10.2] – 2026-11-28 — Network impact measured
 
 ### Added
